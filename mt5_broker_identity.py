@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+from mt5_opt_report import read_report_text
 from mt5_portfolio_merge import resolve_favorite_company_for_portfolio
 from mt5_workspace import PACKAGE_ROOT
 
@@ -70,6 +72,18 @@ def read_terminal_server(data_dir: Path) -> str | None:
             server = value.strip()
             return server or None
     return None
+
+
+def read_tester_report_server(report_path: Path) -> str | None:
+    """Read the server named in an MT5 HTML tester report header."""
+    try:
+        report = read_report_text(report_path)
+    except (OSError, UnicodeError):
+        return None
+    match = re.search(
+        r"<b>\s*([^<>]+?)\s+\(Build\s+\d+\)\s*</b>", report[:8192], re.I
+    )
+    return match.group(1).strip() if match else None
 
 
 def load_server_companies(

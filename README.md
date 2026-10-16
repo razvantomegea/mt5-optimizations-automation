@@ -264,6 +264,8 @@ python mt5_portfolio_favorites.py
 
 Requires `POSITIONRELAY_USER_ID`, local real-tick reports and `.set` files, and an available MT5 terminal with matching tester history. With the heartbeat worker running, adding or removing a favorite queues an automatic rebuild. Add is disabled during an active optimization batch; remove remains available and its file move and rebuild wait until the batch ends. Adjacent favorite changes use one rebuild. The dashboard hides stale metrics and shows a refresh error if the MT5 test fails. Each company is prepared independently: missing reports or a tester memory abort store an `unavailable` snapshot for that company so another company's verified metrics can still publish, while the sync command still fails until every company is verified. The combined tester has no fixed configuration-count cap, but a run stops if local tester agents exceed 16 GB of working memory by default (`MT5_PORTFOLIO_MEMORY_LIMIT_MB` can raise this on a larger machine); this leaves the portfolio unavailable instead of publishing partial metrics. Run the command above for a manual rebuild or migration from the old merged `all-favorites` snapshot.
 
+After switching the MT5 account to another broker, the next portfolio refresh matches the terminal's `Server` to the existing favorite tester reports before starting a combined test. The heartbeat can stay open; a test already in progress still has to finish or be stopped before the next refresh.
+
 ### Run unit tests
 
 ```powershell

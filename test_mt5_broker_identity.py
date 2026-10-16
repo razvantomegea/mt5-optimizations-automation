@@ -10,6 +10,7 @@ from mt5_broker_identity import (
     BrokerMismatchError,
     load_server_companies,
     read_terminal_server,
+    read_tester_report_server,
     record_server_company,
     resolve_terminal_company,
 )
@@ -44,6 +45,22 @@ def test_read_terminal_server_missing_file(tmp_path: Path) -> None:
 def test_read_terminal_server_empty_value(tmp_path: Path) -> None:
     _write_common_ini(tmp_path, "[Common]\nServer=\n")
     assert read_terminal_server(tmp_path) is None
+
+
+def test_read_tester_report_server_from_header(tmp_path: Path) -> None:
+    report = tmp_path / "realticks.htm"
+    report.write_text(
+        "<b>Strategy Tester Report</b><b>Darwinex-Live (Build 6230)</b>"
+        "<td>Company:</td><td><b>Tradeslide Trading Tech Limited</b></td>",
+        encoding="utf-16",
+    )
+    assert read_tester_report_server(report) == "Darwinex-Live"
+
+
+def test_read_tester_report_server_missing_header(tmp_path: Path) -> None:
+    report = tmp_path / "realticks.htm"
+    report.write_text("<b>Strategy Tester Report</b>", encoding="utf-8")
+    assert read_tester_report_server(report) is None
 
 
 def test_record_and_load_server_companies_round_trip(tmp_path: Path) -> None:

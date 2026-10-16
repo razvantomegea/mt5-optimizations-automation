@@ -487,6 +487,65 @@ def test_refresh_skips_known_other_broker_without_upsert(
     )
 
 
+def test_refresh_identifies_new_terminal_server_before_running_other_company(
+    tmp_path: Path,
+) -> None:
+    pepperstone_report = tmp_path / "pepperstone.htm"
+    pepperstone_report.write_text("<b>PepperstoneEU-Live (Build 6230)</b>", encoding="utf-8")
+    tradeslide_report = tmp_path / "tradeslide.htm"
+    tradeslide_report.write_text("<b>Darwinex-Live (Build 6230)</b>", encoding="utf-8")
+    api = MagicMock()
+    api.get_favorites.return_value = [
+        {
+            "id": "old", "company": PEPPERSTONE, "symbol": "EURGBP",
+            "timeframe": "M15", "profile": "Classic", "pass_id": 1,
+        },
+        {
+            "id": "new", "company": TRADESLIDE, "symbol": "NZDUSD",
+            "timeframe": "M15", "profile": "Classic", "pass_id": 2,
+        },
+    ]
+    with (
+        patch(
+            "mt5_portfolio_favorites.resolve_terminal",
+            return_value=tmp_path / "terminal64.exe",
+        ),
+        patch("mt5_portfolio_favorites.resolve_mt5_data_dir", return_value=tmp_path),
+        patch(
+            "mt5_portfolio_favorites.resolve_terminal_company",
+            return_value=("Darwinex-Live", None),
+        ),
+        patch(
+            "mt5_portfolio_favorites.resolve_strategy_report_path",
+            side_effect=lambda **kw: (
+                pepperstone_report if kw["symbol"] == "EURGBP" else tradeslide_report
+            ),
+        ),
+        patch(
+            "mt5_portfolio_favorites.build_portfolio_manifest",
+            return_value=_manifest(company=TRADESLIDE),
+        ) as manifest_mock,
+        patch(
+            "mt5_portfolio_favorites.run_combined_portfolio",
+            return_value=_verified_result(company=TRADESLIDE),
+        ) as combined_mock,
+    ):
+        results = refresh_company_favorites_portfolios(api)
+
+    assert [
+        result["validation_state"]
+        for result in results if result["company"] == PEPPERSTONE
+    ] == ["skipped"]
+    assert [
+        result["company"]
+        for result in results if result.get("validation_state") != "skipped"
+    ] == [TRADESLIDE]
+    manifest_mock.assert_called_once()
+    combined_mock.assert_called_once()
+    api.upsert_portfolio.assert_called_once()
+    assert api.upsert_portfolio.call_args.args[0]["summary"]["company"] == TRADESLIDE
+
+
 @patch("mt5_portfolio_favorites._lookup_terminal_company", return_value=None)
 @patch("mt5_portfolio_favorites.build_portfolio_manifest")
 @patch("mt5_portfolio_favorites.run_combined_portfolio")

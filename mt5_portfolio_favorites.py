@@ -10,7 +10,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-from mt5_broker_identity import BrokerMismatchError, resolve_terminal_company
+from mt5_broker_identity import (
+    BrokerMismatchError,
+    read_tester_report_server,
+    resolve_terminal_company,
+)
 from mt5_env import load_repo_env
 from mt5_paths import resolve_terminal
 from mt5_portfolio_combined import run_combined_portfolio
@@ -21,6 +25,7 @@ from mt5_portfolio_merge import (
     merge_strategy_series,
     normalize_favorite_export_rows,
     resolve_favorite_company_for_portfolio,
+    resolve_strategy_report_path,
 )
 from mt5_position_relay_api import PositionRelayOptimizerApi
 from mt5_position_relay_auth import assert_optimizer_access
@@ -258,8 +263,31 @@ def prepare_company_skipped_portfolio(
     )
 
 
-def _lookup_terminal_company() -> str | None:
-    """Best-effort: Server= from common.ini mapped through the learned cache."""
+def _infer_terminal_company_from_reports(
+    server: str, groups: list[FavoriteCompanyGroup]
+) -> str | None:
+    """Identify an uncached terminal server from existing favorite reports."""
+    matches: list[str] = []
+    for group in groups:
+        for row in group.rows:
+            report_path = resolve_strategy_report_path(
+                symbol=str(row.get("symbol") or ""),
+                timeframe=str(row.get("timeframe") or ""),
+                profile=str(row.get("profile") or "") or None,
+                pass_id=row.get("pass_id", row.get("passId")),
+                report_stem=str(row.get("report_stem") or row.get("reportStem") or "") or None,
+            )
+            if report_path is None:
+                continue
+            report_server = read_tester_report_server(report_path)
+            if report_server and report_server.casefold() == server.casefold():
+                matches.append(group.company)
+                break
+    return matches[0] if len(matches) == 1 else None
+
+
+def _lookup_terminal_company(groups: list[FavoriteCompanyGroup] | None = None) -> str | None:
+    """Identify the terminal broker from its server cache or favorite reports."""
     try:
         terminal = resolve_terminal(required=False)
         if terminal is None:
@@ -276,7 +304,9 @@ def _lookup_terminal_company() -> str | None:
         )
     except (FileNotFoundError, OSError, ValueError, RuntimeError):
         return None
-    _server, company = resolve_terminal_company(data_dir)
+    server, company = resolve_terminal_company(data_dir)
+    if company is None and server and groups:
+        return _infer_terminal_company_from_reports(server, groups)
     return company
 
 
@@ -424,7 +454,7 @@ def refresh_company_favorites_portfolios(
     """
     rows = normalize_favorite_export_rows(api.get_favorites())
     grouped = group_favorites_by_company(rows)
-    terminal_company = _lookup_terminal_company()
+    terminal_company = _lookup_terminal_company(grouped)
 
     if company is not None:
         resolved = resolve_favorite_company_for_portfolio(company)
