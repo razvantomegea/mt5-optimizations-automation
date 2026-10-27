@@ -361,6 +361,67 @@ def test_process_favorite_command_marks_failed_when_portfolio_refresh_fails() ->
     )
 
 
+def test_process_rebuild_portfolio_syncs_then_builds() -> None:
+    worker_store = MagicMock()
+    run_sync_favorites = MagicMock()
+    run_portfolio_build = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_portfolio_build=run_portfolio_build,
+        run_sync_favorites=run_sync_favorites,
+    )
+
+    heartbeat.process_command(
+        {
+            "id": "cmd-rebuild",
+            "action": "rebuild_portfolio",
+            "payload": {"source": "dashboard"},
+        }
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    run_sync_favorites.assert_called_once()
+    run_portfolio_build.assert_called_once()
+    worker_store.mark_command_done.assert_called_with(
+        command_id="cmd-rebuild",
+        status="done",
+    )
+
+
+def test_process_rebuild_portfolio_marks_failed_when_sync_fails() -> None:
+    worker_store = MagicMock()
+    run_sync_favorites = MagicMock(side_effect=RuntimeError("sync failed"))
+    run_portfolio_build = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_portfolio_build=run_portfolio_build,
+        run_sync_favorites=run_sync_favorites,
+    )
+
+    heartbeat.process_command(
+        {
+            "id": "cmd-rebuild",
+            "action": "rebuild_portfolio",
+            "payload": {"source": "dashboard"},
+        }
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    run_sync_favorites.assert_called_once()
+    run_portfolio_build.assert_not_called()
+    worker_store.mark_command_done.assert_called_with(
+        command_id="cmd-rebuild",
+        status="failed",
+        error="sync failed",
+    )
+
+
 def test_poll_coalesces_adjacent_favorite_changes_into_one_build() -> None:
     from threading import Event
 

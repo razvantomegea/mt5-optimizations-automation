@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from mt5_batch_optimize import (
@@ -9,9 +10,12 @@ from mt5_batch_optimize import (
     DEFAULT_MIN_SCALED_RISK,
     DEFAULT_TARGET_EQUITY_DD,
     compute_scaled_risk,
+    empty_stub_report_message,
     extract_backtest_equity_dd_pct,
     finalize_scaled_risk,
+    log_shows_tick_download_cancel,
     parse_equity_drawdown_relative_pct,
+    read_utf16le_log_tail,
 )
 
 
@@ -178,8 +182,9 @@ def test_assert_backtest_report_usable_rejects_empty_stub(tmp_path: Path) -> Non
         "<td>Equity Drawdown Relative:</td><td><b>0% (0)</b></td>",
         encoding="utf-8",
     )
-    with pytest.raises(RuntimeError, match="Empty MT5 backtest stub"):
+    with pytest.raises(RuntimeError, match="localhost:3000") as exc_info:
         assert_backtest_report_usable(report, expected_deposit="100000")
+    assert "history-ticks download" not in str(exc_info.value)
 
 
 def test_assert_backtest_report_usable_accepts_real_report(tmp_path: Path) -> None:
@@ -210,3 +215,72 @@ def test_assert_backtest_report_usable_rejects_deposit_mismatch(tmp_path: Path) 
     )
     with pytest.raises(RuntimeError, match="expected deposit"):
         assert_backtest_report_usable(report, expected_deposit="100000")
+
+
+def _write_utf16le_tester_log(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe" + body.encode("utf-16-le"))
+
+
+def test_read_utf16le_log_tail_reads_trailing_lines(tmp_path: Path) -> None:
+    log_path = tmp_path / "20261023.log"
+    # Prefix padding large enough that a small max_bytes truncates the head.
+    prefix = "PAD\t0\t10:00:00.000\tTester\told line\n" * 200
+    body = (
+        prefix
+        + "QD\t0\t11:21:40.818\tTester\tSP500: preliminary downloading of "
+        "history ticks canceled\n"
+        + "II\t3\t11:21:40.818\tTester\tno history data, stop testing\n"
+    )
+    _write_utf16le_tester_log(log_path, body)
+    tail = read_utf16le_log_tail(log_path, max_bytes=800)
+    assert "history ticks canceled" in tail
+    assert "no history data" in tail
+
+
+def test_log_shows_tick_download_cancel_after_started_at(tmp_path: Path) -> None:
+    log_path = tmp_path / "Tester" / "logs" / "20261023.log"
+    early = "CG\t0\t11:00:00.000\tTester\tSP500: history ticks canceled\n"
+    late = (
+        "QD\t0\t11:21:40.818\tTester\tSP500: preliminary downloading of "
+        "history ticks canceled\n"
+        "II\t3\t11:21:40.818\tTester\tno history data, stop testing\n"
+    )
+    _write_utf16le_tester_log(log_path, early + late)
+
+    started_at = datetime(2026, 10, 23, 11, 21, 30).timestamp()
+    assert log_shows_tick_download_cancel(
+        tmp_path, started_at=started_at, log_path=log_path
+    )
+
+    # Marker only before the run window must be ignored.
+    early_only = tmp_path / "early.log"
+    _write_utf16le_tester_log(early_only, early)
+    assert not log_shows_tick_download_cancel(
+        tmp_path, started_at=started_at, log_path=early_only
+    )
+
+
+def test_empty_stub_report_message_tick_vs_port_hint(tmp_path: Path) -> None:
+    report = tmp_path / "stub.htm"
+    port_msg = empty_stub_report_message(
+        report_path=report,
+        deposit=0.0,
+        bars=0.0,
+        trades=0.0,
+        expected=100000.0,
+        tick_download_cancelled=False,
+    )
+    assert "localhost:3000" in port_msg
+    assert "history-ticks download" not in port_msg
+
+    tick_msg = empty_stub_report_message(
+        report_path=report,
+        deposit=0.0,
+        bars=0.0,
+        trades=0.0,
+        expected=100000.0,
+        tick_download_cancelled=True,
+    )
+    assert "history-ticks download" in tick_msg
+    assert "localhost:3000" not in tick_msg

@@ -26,6 +26,7 @@ from mt5_portfolio_favorites import (
 )
 from mt5_position_relay_api import PositionRelayOptimizerApi
 from mt5_position_relay_auth import assert_optimizer_access
+from mt5_sync_favorites import main as sync_favorites_main
 from mt5_workspace import PACKAGE_ROOT
 
 HEARTBEAT_MS = 10_000
@@ -33,6 +34,7 @@ BATCH_SCRIPT = PACKAGE_ROOT / "mt5_batch_optimize.py"
 STOP_SCRIPT = PACKAGE_ROOT / "mt5_stop.py"
 CLEAN_SCRIPT = PACKAGE_ROOT / "mt5_clean_cache.py"
 FAVORITE_SCRIPT = PACKAGE_ROOT / "mt5_favorite_strategy.py"
+SYNC_FAVORITES_SCRIPT = PACKAGE_ROOT / "mt5_sync_favorites.py"
 
 
 def log(message: str) -> None:
@@ -246,6 +248,14 @@ class HeartbeatHost:
         if refresh_has_unavailable(results):
             raise RuntimeError(unavailable_refresh_error(results))
 
+    def run_sync_favorites(self) -> None:
+        """Copy dashboard Favorites from Best → Favorites before a manual rebuild."""
+        load_repo_env()
+        code = sync_favorites_main([])
+        if code != 0:
+            raise RuntimeError(f"{SYNC_FAVORITES_SCRIPT.name} exited with code {code}")
+        log("Favorites sync complete")
+
     def run_cycle(self) -> None:
         try:
             self._heartbeat.touch_heartbeat()
@@ -288,6 +298,9 @@ def build_host() -> HeartbeatHost:
     def run_portfolio_build() -> None:
         host_holder["host"].run_portfolio_build()
 
+    def run_sync_favorites() -> None:
+        host_holder["host"].run_sync_favorites()
+
     heartbeat = create_optimizer_heartbeat(
         worker_store=api,
         run_optimize=run_optimize,
@@ -295,6 +308,7 @@ def build_host() -> HeartbeatHost:
         run_clean=run_clean,
         run_favorite=run_favorite,
         run_portfolio_build=run_portfolio_build,
+        run_sync_favorites=run_sync_favorites,
         run_skip_robustness=run_skip_robustness,
         log=log,
     )

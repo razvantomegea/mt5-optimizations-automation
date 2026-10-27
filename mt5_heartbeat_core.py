@@ -66,6 +66,7 @@ RunStopFn = Callable[[], None]
 RunCleanFn = Callable[[], None]
 RunFavoriteFn = Callable[[str, str, bool], None]
 RunPortfolioBuildFn = Callable[[], None]
+RunSyncFavoritesFn = Callable[[], None]
 RunSkipRobustnessFn = Callable[[SkipRobustnessCommand], None]
 
 
@@ -344,6 +345,7 @@ class OptimizerHeartbeat:
         run_clean: RunCleanFn,
         run_favorite: RunFavoriteFn,
         run_portfolio_build: RunPortfolioBuildFn | None = None,
+        run_sync_favorites: RunSyncFavoritesFn | None = None,
         run_skip_robustness: RunSkipRobustnessFn | None = None,
         log: LogFn | None = None,
         random_id: Callable[[], str] | None = None,
@@ -354,6 +356,7 @@ class OptimizerHeartbeat:
         self._run_clean = run_clean
         self._run_favorite = run_favorite
         self._run_portfolio_build = run_portfolio_build or (lambda: None)
+        self._run_sync_favorites = run_sync_favorites or (lambda: None)
         self._run_skip_robustness = run_skip_robustness or (lambda _payload: None)
         self._log = log or (lambda _message: None)
         self._random_id = random_id or (lambda: str(uuid.uuid4()))
@@ -419,6 +422,9 @@ class OptimizerHeartbeat:
             if action in {"favorite", "unfavorite"}:
                 self._process_favorite_command(command_id, action, payload)
                 return
+            if action == "rebuild_portfolio":
+                self._process_rebuild_portfolio_command(command_id)
+                return
             if action == "skip_robustness":
                 self._process_skip_robustness_command(command_id, payload)
                 return
@@ -445,6 +451,10 @@ class OptimizerHeartbeat:
         self._run_favorite(set_file, symbol, action == "unfavorite")
         self._launch_portfolio_build([command_id])
 
+    def _process_rebuild_portfolio_command(self, command_id: str) -> None:
+        """Manual dashboard rebuild: sync Favorites files, then combined portfolio."""
+        self._launch_portfolio_build([command_id], sync_favorites=True)
+
     def _process_favorite_batch(self, first: dict[str, Any]) -> None:
         command_ids: list[str] = []
         command: dict[str, Any] | None = first
@@ -464,12 +474,19 @@ class OptimizerHeartbeat:
         if command_ids:
             self._launch_portfolio_build(command_ids)
 
-    def _launch_portfolio_build(self, command_ids: list[str]) -> None:
+    def _launch_portfolio_build(
+        self,
+        command_ids: list[str],
+        *,
+        sync_favorites: bool = False,
+    ) -> None:
 
         import threading
 
         def runner() -> None:
             try:
+                if sync_favorites:
+                    self._run_sync_favorites()
                 self._run_portfolio_build()
                 for command_id in command_ids:
                     self._worker_store.mark_command_done(command_id=command_id, status="done")
@@ -603,6 +620,7 @@ def create_optimizer_heartbeat(
     run_clean: RunCleanFn,
     run_favorite: RunFavoriteFn | None = None,
     run_portfolio_build: RunPortfolioBuildFn | None = None,
+    run_sync_favorites: RunSyncFavoritesFn | None = None,
     run_skip_robustness: RunSkipRobustnessFn | None = None,
     log: LogFn | None = None,
     random_id: Callable[[], str] | None = None,
@@ -614,6 +632,7 @@ def create_optimizer_heartbeat(
         run_clean=run_clean,
         run_favorite=run_favorite or (lambda _set_file, _symbol, _unfavorite: None),
         run_portfolio_build=run_portfolio_build or (lambda: None),
+        run_sync_favorites=run_sync_favorites,
         run_skip_robustness=run_skip_robustness,
         log=log,
         random_id=random_id,

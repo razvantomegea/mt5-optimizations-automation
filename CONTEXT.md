@@ -17,8 +17,8 @@ _Avoid_: chart timeframe; `HTF*` / `TrendCurrent` naming (retired Multi/SwingHA 
 _Avoid_: allowlisted-only like D1/W1; treating M5 as Higher Timeframe-only
 
 **M5 Base-set Matrix**:
-Canonical **Base set** for **Chart Timeframe** M5: Classic = `Trend` (permutates `CLASSIC_TREND_TIMEFRAME` from M4→D1).
-_Avoid_: a separate file per Higher Timeframe value; assuming the M5 grid is an exact M15 copy without checking the enum's M4→D1 range
+Canonical **Base set** for **Chart Timeframe** M5: Classic = `Trend` (permutates `CLASSIC_TREND_TIMEFRAME` from M5→D1; M4 dropped — never on passed/favorite/robust).
+_Avoid_: a separate file per Higher Timeframe value; assuming the M5 grid is an exact M15 copy without checking the enum's M5→D1 range; restoring M4 without evidence
 
 **M5 Default Selection**:
 **Chart Timeframe** M5 is pre-selected with M15/H1/H4 in dashboard defaults and CLI `--timeframes` default (not opt-in like D1/W1). Allowlist/default order: `M5, M15, H1, H4` (+ `D1, W1` allow-only).
@@ -55,7 +55,7 @@ _Avoid_: soft-passing `holding_too_long`; confusing with `max_stagnation_days` (
 
 ### Soft Pass
 
-A validated row that failed **only** the return-quality reject (`low_calmar`): not a **Survivor**, amber “low return” in the dashboard, still included in parameter-stats aggregation. Orphan historical `low_cagr` (Calmar missing) remains Soft Pass. Live CLI = `--min-validation-calmar` (default 1). One-shot `low_cagr` migrator was run and deleted on purpose — do not restore.
+A validated row that failed **only** the return-quality reject (`low_calmar`): not a **Survivor**, amber “low return” in the dashboard, **not** included in parameter-stats aggregation. Orphan historical `low_cagr` (Calmar missing) remains Soft Pass. Live CLI = `--min-validation-calmar` (default 1). One-shot `low_cagr` migrator was run and deleted on purpose — do not restore.
 _Avoid_: treating Soft Pass as Passed/Survivor; soft-passing Sharpe/DD/risk-scaling/`holding_too_long` fails; leaving `low_cagr` as the live producer token; resurrecting the deleted migrator
 
 ### Skip Robustness Optimization

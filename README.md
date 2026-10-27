@@ -120,19 +120,21 @@ Restrict runs with `--strategies Classic` (nested) or `--strategies Default` (fl
 
 ## Environment variables
 
-| Variable                          | Required | Description                                                                              |
-| --------------------------------- | -------- | ---------------------------------------------------------------------------------------- |
-| `MT5_SET_DIR`                     | No\*     | Folder with `.set` grids (default: `./SetFiles` if populated, else `../../EAs/SetFiles`) |
-| `MT5_EXPERT`                      | Yes\*\*  | Compiled EA in `MQL5\Experts` (e.g. `MyEA.ex5`)                                          |
-| `MT5_TERMINAL`                    | No       | Path to `terminal64.exe` (else first existing of FTMO / MetaTrader 5 install)            |
-| `MT5_RISK_INPUT`                  | No       | EA risk input name (default: `RISK`)                                                     |
-| `MT5_SKIP_DAY_INPUT`              | No       | Skip-day input name (default: `SKIP_TRADE_DAY`)                                          |
-| `MT5_SKIP_MONTH_INPUT`            | No       | Skip-month input name (default: `SKIP_MONTH`)                                            |
-| `MT5_SKIP_DAY_GRID`               | No       | Skip-day optimize grid (default: `0\|\|1\|\|1\|\|5\|\|Y`)                                |
-| `MT5_SKIP_MONTH_GRID`             | No       | Skip-month optimize grid (default: `0\|\|1\|\|1\|\|12\|\|Y`)                             |
-| `POSITIONRELAY_USER_ID`           | Yes      | Your PositionRelay User ID (Ultimate plan)                                               |
-| `POSITIONRELAY_API_BASE_URL`      | No       | API host (default: `https://ea-sync-production.up.railway.app`, same as MT5 EAs)         |
-| `POSITIONRELAY_SKIP_ACCESS_CHECK` | No       | `1` to skip subscription check (local dev only)                                          |
+| Variable                                    | Required | Description                                                                              |
+| ------------------------------------------- | -------- | ---------------------------------------------------------------------------------------- |
+| `MT5_SET_DIR`                               | No\*     | Folder with `.set` grids (default: `./SetFiles` if populated, else `../../EAs/SetFiles`) |
+| `MT5_EXPERT`                                | Yes\*\*  | Compiled EA in `MQL5\Experts` (e.g. `MyEA.ex5`)                                          |
+| `MT5_TERMINAL`                              | No       | Path to `terminal64.exe` (else first existing of FTMO / MetaTrader 5 install)            |
+| `MT5_RISK_INPUT`                            | No       | EA risk input name (default: `RISK`)                                                     |
+| `MT5_SKIP_DAY_INPUT`                        | No       | Skip-day input name (default: `SKIP_TRADE_DAY`)                                          |
+| `MT5_SKIP_MONTH_INPUT`                      | No       | Skip-month input name (default: `SKIP_MONTH`)                                            |
+| `MT5_SKIP_DAY_GRID`                         | No       | Skip-day optimize grid (default: `0\|\|1\|\|1\|\|5\|\|Y`)                                |
+| `MT5_SKIP_MONTH_GRID`                       | No       | Skip-month optimize grid (default: `0\|\|1\|\|1\|\|12\|\|Y`)                             |
+| `POSITIONRELAY_USER_ID`                     | Yes      | Your PositionRelay User ID (Ultimate plan)                                               |
+| `POSITIONRELAY_API_BASE_URL`                | No       | API host (default: `https://ea-sync-production.up.railway.app`, same as MT5 EAs)         |
+| `POSITIONRELAY_SKIP_ACCESS_CHECK`           | No       | `1` to skip subscription check (local dev only)                                          |
+| `BACKTEST_SAMPLE_SIGNING_SECRET`            | Operator | 32+ byte secret shared with the server; trusted operator PC only                         |
+| `BACKTEST_SAMPLE_SERVER_UTC_OFFSET_MINUTES` | Operator | Broker server offset from UTC at the sample cutoff; e.g. `120` for UTC+2                 |
 
 \*Required when `SetFiles/` is empty and you do not pass `--validate-set-dir`.
 
@@ -145,7 +147,7 @@ Default mode (**optimize + validate**) runs this sequence for each job (symbol �
 1. Build one Strategy Tester `.ini` in `generated_configs/`.
 2. Copy the `.set` file into `<mt5-data>/MQL5/Profiles/Tester` and launch `terminal64.exe /config:…`.
 3. Wait for optimization to finish (`ShutdownTerminal=1` closes MT5).
-4. Parse the forward optimization XML report, select top passes, and run OHLC + real-ticks backtests. Real-tick probes (`Model=4`) start the tester minimized — that mode freezes the MT5 UI thread until ticks finish.
+4. Parse the forward optimization XML report, select top passes, and run OHLC + real-ticks backtests. Tester launches (including `Model=4` and tick prefetch) open the terminal maximized and focused so you can watch progress.
 5. Copy surviving parameter sets and reports into `reports/Best/`.
 
 When linked to the PositionRelay dashboard (heartbeat worker running), `mt5_db_report.py` pushes job progress and validation rows through the PositionRelay API.
@@ -263,6 +265,8 @@ python mt5_portfolio_favorites.py
 ```
 
 Requires `POSITIONRELAY_USER_ID`, local real-tick reports and `.set` files, and an available MT5 terminal with matching tester history. With the heartbeat worker running, adding or removing a favorite queues an automatic rebuild. Add is disabled during an active optimization batch; remove remains available and its file move and rebuild wait until the batch ends. Adjacent favorite changes use one rebuild. The dashboard hides stale metrics and shows a refresh error if the MT5 test fails. Each company is prepared independently: missing reports or a tester memory abort store an `unavailable` snapshot for that company so another company's verified metrics can still publish, while the sync command still fails until every company is verified. The combined tester has no fixed configuration-count cap, but a run stops if local tester agents exceed 16 GB of working memory by default (`MT5_PORTFOLIO_MEMORY_LIMIT_MB` can raise this on a larger machine); this leaves the portfolio unavailable instead of publishing partial metrics. Run the command above for a manual rebuild or migration from the old merged `all-favorites` snapshot.
+
+On a trusted operator PC, configure both Backtest Sample variables above to compile and attest a Strategy Tester-only `.ex5` after verification. The offset converts end-of-build-date UTC to the broker's simulated tester time. If either variable is absent or sample compilation/upload fails, the verified portfolio remains available without a sample. Never copy the signing secret to subscriber or provider machines.
 
 After switching the MT5 account to another broker, the next portfolio refresh matches the terminal's `Server` to the existing favorite tester reports before starting a combined test. The heartbeat can stay open; a test already in progress still has to finish or be stopped before the next refresh.
 

@@ -1,6 +1,19 @@
 from pathlib import Path
 
-from mt5_sync_favorites import _has_realticks_report
+from mt5_sync_favorites import _copy_set_file, _has_realticks_report
+
+
+def test_copy_set_file_skips_same_path(tmp_path: Path) -> None:
+    favorites = tmp_path / "Favorites"
+    sets_dir = favorites / "sets"
+    sets_dir.mkdir(parents=True)
+    existing = sets_dir / "AUDUSD_M15_Classic_pass56641.set"
+    existing.write_text("RISK=1\n", encoding="utf-8")
+
+    result = _copy_set_file(existing, favorites)
+
+    assert result == existing
+    assert existing.read_text(encoding="utf-8") == "RISK=1\n"
 
 
 def test_has_realticks_report_ignores_deal_equity_sidecar(tmp_path: Path) -> None:

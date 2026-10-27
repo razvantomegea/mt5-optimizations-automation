@@ -8,6 +8,7 @@ import os
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from mt5_broker_identity import (
@@ -45,6 +46,38 @@ class PreparedCompanyPortfolio:
     company: str
     payload: dict[str, Any]
     summary: dict[str, Any]
+    sample_ex5_path: Path | None = None
+    sample_meta: dict[str, Any] | None = None
+
+
+def _maybe_upload_portfolio_sample(
+    api: PositionRelayOptimizerApi,
+    prepared: PreparedCompanyPortfolio,
+    portfolio_generated_at: str | None,
+) -> None:
+    """Upload a Backtest Sample after a verified portfolio upsert (best-effort)."""
+    if prepared.sample_ex5_path is None or prepared.sample_meta is None:
+        return
+    if not isinstance(portfolio_generated_at, str) or not portfolio_generated_at:
+        print(
+            f"[portfolio] backtest sample upload skipped for {prepared.portfolio_id}: "
+            "portfolio upsert returned no snapshot timestamp",
+            file=sys.stderr,
+        )
+        return
+    try:
+        api.upload_portfolio_sample(
+            portfolio_id=prepared.portfolio_id,
+            ex5_path=prepared.sample_ex5_path,
+            meta=prepared.sample_meta,
+            portfolio_generated_at=portfolio_generated_at,
+        )
+    except Exception as exc:  # noqa: BLE001 — sample must not fail verification upsert
+        print(
+            f"[portfolio] backtest sample upload skipped for "
+            f"{prepared.portfolio_id}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _result_summary(merged: Any) -> dict[str, Any]:
@@ -230,6 +263,8 @@ def prepare_company_verified_portfolio(
         company=manifest.company,
         payload=combined.payload,
         summary=combined.summary,
+        sample_ex5_path=combined.sample_ex5_path,
+        sample_meta=combined.sample_meta,
     )
 
 
@@ -364,7 +399,8 @@ def build_company_favorites_portfolio(
     rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     prepared = prepare_company_favorites_portfolio(company=company, rows=rows)
-    api.upsert_portfolio(prepared.payload)
+    generated_at = api.upsert_portfolio(prepared.payload)
+    _maybe_upload_portfolio_sample(api, prepared, generated_at)
     return prepared.summary
 
 
@@ -375,7 +411,8 @@ def build_company_verified_portfolio(
     rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     prepared = prepare_company_verified_portfolio(company=company, rows=rows)
-    api.upsert_portfolio(prepared.payload)
+    generated_at = api.upsert_portfolio(prepared.payload)
+    _maybe_upload_portfolio_sample(api, prepared, generated_at)
     return prepared.summary
 
 
@@ -468,7 +505,8 @@ def refresh_company_favorites_portfolios(
             terminal_company=terminal_company,
         )
         if should_upsert:
-            api.upsert_portfolio(prepared.payload)
+            generated_at = api.upsert_portfolio(prepared.payload)
+            _maybe_upload_portfolio_sample(api, prepared, generated_at)
         return [prepared.summary]
 
     if not rows:
@@ -493,7 +531,8 @@ def refresh_company_favorites_portfolios(
     keep_ids: list[str] = []
     for item, should_upsert in prepared_items:
         if should_upsert:
-            api.upsert_portfolio(item.payload)
+            generated_at = api.upsert_portfolio(item.payload)
+            _maybe_upload_portfolio_sample(api, item, generated_at)
         results.append(item.summary)
         keep_ids.append(item.portfolio_id)
 

@@ -96,7 +96,12 @@ def _merged_portfolio(*, company: str = TRADESLIDE) -> MergedPortfolio:
     )
 
 
-def _verified_result(*, company: str) -> CombinedPortfolioResult:
+def _verified_result(
+    *,
+    company: str,
+    sample_ex5_path: Path | None = None,
+    sample_meta: dict | None = None,
+) -> CombinedPortfolioResult:
     portfolio_id = build_company_portfolio_id(company)
     summary = {
         "portfolio_id": portfolio_id,
@@ -116,6 +121,8 @@ def _verified_result(*, company: str) -> CombinedPortfolioResult:
         },
         summary=summary,
         report_path=Path("combined.htm"),
+        sample_ex5_path=sample_ex5_path,
+        sample_meta=sample_meta,
     )
 
 
@@ -782,3 +789,81 @@ def test_main_returns_error_when_api_fails(
 
     assert exit_code == 1
     assert "PositionRelay API unavailable" in capsys.readouterr().err
+
+
+@patch("mt5_portfolio_favorites.build_portfolio_manifest")
+@patch("mt5_portfolio_favorites.run_combined_portfolio")
+def test_verified_upsert_uploads_sample_when_present(
+    combined_mock: MagicMock,
+    manifest_mock: MagicMock,
+    tmp_path: Path,
+) -> None:
+    from mt5_portfolio_favorites import build_company_verified_portfolio
+
+    sample_path = tmp_path / "sample.ex5"
+    sample_path.write_bytes(b"ex5-bytes")
+    meta = {"cutoffDate": "2026-10-22", "symbols": ["EURUSD"]}
+    manifest_mock.return_value = _manifest(company="FTMO")
+    combined_mock.return_value = _verified_result(
+        company="FTMO",
+        sample_ex5_path=sample_path,
+        sample_meta=meta,
+    )
+    api = MagicMock()
+    api.upsert_portfolio.return_value = "2026-10-22T12:00:00.000Z"
+
+    build_company_verified_portfolio(
+        api,
+        company="FTMO",
+        rows=[
+            {
+                "id": "strategy-a",
+                "symbol": "EURUSD",
+                "timeframe": "M15",
+                "company": "FTMO",
+                "summary": {"deposit": 100_000},
+                "parameters": {},
+                "equity_curve": [],
+            }
+        ],
+    )
+
+    api.upsert_portfolio.assert_called_once()
+    api.upload_portfolio_sample.assert_called_once_with(
+        portfolio_id=FTMO_PORTFOLIO_ID,
+        ex5_path=sample_path,
+        meta=meta,
+        portfolio_generated_at="2026-10-22T12:00:00.000Z",
+    )
+
+
+@patch("mt5_portfolio_favorites.build_portfolio_manifest")
+@patch("mt5_portfolio_favorites.run_combined_portfolio")
+def test_verified_upsert_skips_sample_upload_when_absent(
+    combined_mock: MagicMock,
+    manifest_mock: MagicMock,
+) -> None:
+    from mt5_portfolio_favorites import build_company_verified_portfolio
+
+    manifest_mock.return_value = _manifest(company="FTMO")
+    combined_mock.return_value = _verified_result(company="FTMO")
+    api = MagicMock()
+
+    build_company_verified_portfolio(
+        api,
+        company="FTMO",
+        rows=[
+            {
+                "id": "strategy-a",
+                "symbol": "EURUSD",
+                "timeframe": "M15",
+                "company": "FTMO",
+                "summary": {"deposit": 100_000},
+                "parameters": {},
+                "equity_curve": [],
+            }
+        ],
+    )
+
+    api.upsert_portfolio.assert_called_once()
+    api.upload_portfolio_sample.assert_not_called()

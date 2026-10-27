@@ -1,5 +1,6 @@
 from pathlib import Path
 from dataclasses import replace
+from datetime import date
 
 import pytest
 
@@ -124,3 +125,68 @@ def test_generated_ea_gates_disjoint_source_windows() -> None:
     assert "if(TimeCurrent() >= gPortfolioEndTimes[i])" in source
     assert "if(bar == 0 || bar == gPortfolioContexts[i].lastBarTime) continue;" in source
     assert "CloseAllEATrades();" in source
+
+
+def test_sample_cutoff_none_matches_verified_source() -> None:
+    """Non-sample generation must stay byte-identical when sample_cutoff is omitted."""
+    manifest = _manifest(2)
+    sets = _sets_dir()
+    assert generate_portfolio_ea(manifest, sets_dir=sets) == generate_portfolio_ea(
+        manifest, sets_dir=sets, sample_cutoff=None
+    )
+
+
+def test_sample_ea_is_tester_only_with_cutoff_and_suffix() -> None:
+    base = _manifest(2)
+    manifest = replace(
+        base,
+        from_date="2026.09.14",
+        to_date="2026.09.18",
+        strategies=(
+            replace(
+                base.strategies[0],
+                source_from_date="2026.09.14",
+                source_to_date="2026.09.16",
+            ),
+            replace(
+                base.strategies[1],
+                source_from_date="2026.09.16",
+                source_to_date="2026.09.18",
+            ),
+        ),
+    )
+    source = generate_portfolio_ea(
+        manifest,
+        sets_dir=_sets_dir(),
+        sample_cutoff=date(2026, 10, 22),
+        sample_server_utc_offset_minutes=120,
+    )
+    assert 'input string SYMBOL_SUFFIX = "";' in source
+    assert (
+        "const datetime SAMPLE_CUTOFF = D'2026.10.23 02:00:00';"
+        in source
+    )
+    assert "Strategy Tester only" in source
+    assert (
+        'Print("ERROR: This EA is a PositionRelay Backtest Sample and only runs in Strategy Tester.");'
+        in source
+    )
+    assert (
+        'Print("ERROR: Backtest Sample cutoff reached; trading is disabled.");'
+        in source
+    )
+    assert "double OnTester()" not in source
+    assert 'gStrategySymbol = "EURUSD" + SYMBOL_SUFFIX;' in source
+    # Early window stays at its own end; to_date window extends to cutoff.
+    assert 'gPortfolioEndTimes[index] = StringToTime("2026.09.16 00:00:00");' in source
+    assert 'gPortfolioEndTimes[index] = StringToTime("2026.10.23 02:00:00");' in source
+    assert "END_YEAR = 2026;" in source
+
+
+def test_sample_requires_operator_broker_utc_offset() -> None:
+    with pytest.raises(ValueError, match="broker UTC offset"):
+        generate_portfolio_ea(
+            _manifest(1),
+            sets_dir=_sets_dir(),
+            sample_cutoff=date(2026, 10, 22),
+        )

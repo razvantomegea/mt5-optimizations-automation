@@ -44,6 +44,7 @@ from mt5_tester_runtime import (
     wait_for_terminal_exit,
     write_ini,
 )
+from mt5_tick_prefetch import ensure_ticks
 from mt5_workspace import PACKAGE_ROOT
 
 SKIP_ROBUSTNESS_DD_MARGIN = 1.0
@@ -410,6 +411,15 @@ def run_skip_stress_optimization(
         "Visual": "0",
     }
     write_ini(ini_path, cfg)
+    ensure_ticks(
+        terminal=terminal,
+        install_dir=install_dir,
+        data_dir=data_dir,
+        portable=portable,
+        symbols=[symbol],
+        from_date=from_date,
+        to_date=to_date,
+    )
     cmd = [str(terminal)]
     if portable:
         cmd.append("/portable")

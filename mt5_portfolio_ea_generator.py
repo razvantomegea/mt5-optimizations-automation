@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from mt5_portfolio_manifest import PortfolioManifest
@@ -137,14 +137,32 @@ def generate_portfolio_ea(
     *,
     sets_dir: Path,
     export_file: str = "portfolio_combined_equity.json",
+    sample_cutoff: date | None = None,
+    sample_server_utc_offset_minutes: int | None = None,
 ) -> str:
-    """Return compilable MQL5 source with no fixed strategy count."""
+    """Return compilable MQL5 source with no fixed strategy count.
+
+    When ``sample_cutoff`` is set, emit a client Backtest Sample: Strategy Tester
+    only, ``SYMBOL_SUFFIX`` input, no trades at/after the day after the cutoff,
+    strategies that ended at the portfolio ``to_date`` extend to that boundary,
+    and no ``OnTester`` equity export.
+    """
     if not manifest.strategies:
         raise ValueError("Portfolio must contain at least one strategy")
     if manifest.tester_model != 4:
         raise ValueError("Portfolio requires real-tick tester model 4")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.json", export_file):
         raise ValueError("Portfolio equity export filename is invalid")
+    sample_boundary: datetime | None = None
+    if sample_cutoff is not None:
+        if (
+            sample_server_utc_offset_minutes is None
+            or not -720 <= sample_server_utc_offset_minutes <= 840
+        ):
+            raise ValueError("Backtest Sample requires a broker UTC offset in minutes")
+        sample_boundary = datetime.combine(
+            sample_cutoff + timedelta(days=1), datetime.min.time()
+        ) + timedelta(minutes=sample_server_utc_offset_minutes)
     source = _read_canonical_ea()
     inputs = _input_definitions(source)
     config_lines = ["void ApplyPortfolioConfig(const int index)", "  {", "   switch(index)", "     {"]
@@ -162,6 +180,13 @@ def generate_portfolio_ea(
             raise ValueError(f"Invalid source window for {strategy.result_id}") from exc
         if not (manifest.from_date <= start < end <= manifest.to_date):
             raise ValueError(f"Source window is outside portfolio span for {strategy.result_id}")
+        extends_to_cutoff = False
+        if sample_boundary is not None:
+            if end == manifest.to_date:
+                end_date = sample_boundary
+                extends_to_cutoff = True
+            elif end_date > sample_boundary:
+                end_date = sample_boundary
         set_path = sets_dir / strategy.set_file
         values = _read_set_values(set_path)
         unknown = set(values) - set(inputs)
@@ -172,12 +197,24 @@ def generate_portfolio_ea(
             raw = values.get(name, default)
             if name == "EXPERT_MAGIC":
                 raw = str(strategy.magic)
+            if (
+                extends_to_cutoff
+                and sample_boundary is not None
+                and name == "END_YEAR"
+            ):
+                raw = str(max(int(float(raw)), sample_boundary.year))
             config_lines.append(f"         {name} = {_mql_literal(kind, raw)};")
+        if sample_cutoff is not None:
+            symbol_assign = (
+                f'         gStrategySymbol = "{strategy.symbol}" + SYMBOL_SUFFIX;'
+            )
+        else:
+            symbol_assign = f'         gStrategySymbol = "{strategy.symbol}";'
         config_lines += [
-            f'         gStrategySymbol = "{strategy.symbol}";',
+            symbol_assign,
             f"         gStrategyPeriod = PERIOD_{strategy.timeframe};",
             f'         gPortfolioStartTimes[index] = StringToTime("{start_date:%Y.%m.%d} 00:00:00");',
-            f'         gPortfolioEndTimes[index] = StringToTime("{end_date:%Y.%m.%d} 00:00:00");',
+            f'         gPortfolioEndTimes[index] = StringToTime("{end_date:%Y.%m.%d %H:%M:%S}");',
             "         TIMEFRAME = gStrategyPeriod;",
             "         break;",
             "        }",
@@ -369,12 +406,43 @@ def generate_portfolio_ea(
         "  }",
     ]
 
+    if sample_boundary is not None:
+        on_init_gate = [
+            "int OnInit()",
+            "  {",
+            "   if(!MQLInfoInteger(MQL_TESTER))",
+            "     {",
+            '      Print("ERROR: This EA is a PositionRelay Backtest Sample and only runs in Strategy Tester.");',
+            "      return INIT_FAILED;",
+            "     }",
+            "   if(TimeCurrent() >= SAMPLE_CUTOFF)",
+            "     {",
+            '      Print("ERROR: Backtest Sample cutoff reached; trading is disabled.");',
+            "      return INIT_FAILED;",
+            "     }",
+        ]
+        on_tester_lines: list[str] = []
+        sample_preamble = [
+            '#property description "Strategy Tester only — PositionRelay Backtest Sample"',
+            'input string SYMBOL_SUFFIX = "";',
+            f"const datetime SAMPLE_CUTOFF = D'{sample_boundary:%Y.%m.%d %H:%M:%S}';",
+        ]
+    else:
+        on_init_gate = [
+            "int OnInit()",
+            "  {",
+            "   if(!MQLInfoInteger(MQL_TESTER)) return INIT_FAILED;",
+        ]
+        on_tester_lines = [
+            "double OnTester() { CapturePortfolioEquity(); return ExportPortfolioEquity() ? 1.0 : 0.0; }",
+        ]
+        sample_preamble = []
+
     driver = [
+        *sample_preamble,
         f"const int PORTFOLIO_STRATEGY_COUNT = {len(manifest.strategies)};",
         *struct_lines, *config_lines, *save_lines, *load_lines, *equity_driver,
-        "int OnInit()",
-        "  {",
-        "   if(!MQLInfoInteger(MQL_TESTER)) return INIT_FAILED;",
+        *on_init_gate,
         "   ArrayResize(gPortfolioContexts, PORTFOLIO_STRATEGY_COUNT);",
         "   ArrayResize(gPortfolioTradeCounts, PORTFOLIO_STRATEGY_COUNT);",
         "   ArrayResize(gPortfolioStartTimes, PORTFOLIO_STRATEGY_COUNT);",
@@ -393,7 +461,17 @@ def generate_portfolio_ea(
         "      lastLongSignalTp = 0; lastShortSignalTp = 0;",
         "      swing.calculatedAt = 0; cachedMinTP = 0; useTimeframe = false;",
         "      ApplyPortfolioConfig(i);",
-        "      if(!SymbolSelect(gStrategySymbol, true)) return INIT_FAILED;",
+        *(
+            [
+                "      if(!SymbolSelect(gStrategySymbol, true))",
+                "        {",
+                '         Print("ERROR: SymbolSelect failed for ", gStrategySymbol);',
+                "         return INIT_FAILED;",
+                "        }",
+            ]
+            if sample_cutoff is not None
+            else ["      if(!SymbolSelect(gStrategySymbol, true)) return INIT_FAILED;"]
+        ),
         "      if(StrategyOnInit() != INIT_SUCCEEDED) return INIT_FAILED;",
         "      SavePortfolioContext(i);",
         "     }",
@@ -458,6 +536,6 @@ def generate_portfolio_ea(
         "      StrategyOnDeinit(reason);",
         "     }",
         "  }",
-        "double OnTester() { CapturePortfolioEquity(); return ExportPortfolioEquity() ? 1.0 : 0.0; }",
+        *on_tester_lines,
     ]
     return source + "\n\n// Generated portfolio context and tester driver.\n" + "\n".join(driver) + "\n"

@@ -26,8 +26,8 @@ LOCAL_TESTER_AGENT_PORT = 3000
 # Local agents may occupy a contiguous span (3000–3015).
 LOCAL_TESTER_AGENT_PORT_SPAN = 16
 _ALLOWED_ON_TESTER_PORT = frozenset({"metatester64.exe", "terminal64.exe"})
-# Win32 ShowWindow: minimize without activating (real-tick single tests freeze the UI).
-SW_SHOWMINNOACTIVE = 7
+# Win32 ShowWindow: maximize and activate so the operator can watch tick download / tester.
+SW_SHOWMAXIMIZED = 3
 
 _managed_terminal: subprocess.Popen[Any] | None = None
 
@@ -64,39 +64,102 @@ def format_set_param_value(v: Any) -> str:
     return str(v)
 
 
-def write_ini(path: Path, cfg: dict[str, Any]) -> None:
-    lines = ["[Tester]"]
-    ordered_keys = [
-        "Expert",
-        "ExpertParameters",
-        "Symbol",
-        "Period",
-        "Login",
-        "Model",
-        "ExecutionMode",
-        "Optimization",
-        "OptimizationCriterion",
-        "FromDate",
-        "ToDate",
-        "ForwardMode",
-        "ForwardDate",
-        "Report",
-        "ReplaceReport",
-        "ShutdownTerminal",
-        "Deposit",
-        "Currency",
-        "Leverage",
-        "UseLocal",
-        "UseRemote",
-        "UseCloud",
-        "Visual",
-        "Port",
-    ]
-    for key in ordered_keys:
-        value = cfg.get(key)
-        if value not in (None, ""):
-            lines.append(f"{key}={value}")
+_TESTER_INI_KEYS = (
+    "Expert",
+    "ExpertParameters",
+    "Symbol",
+    "Period",
+    "Login",
+    "Model",
+    "ExecutionMode",
+    "Optimization",
+    "OptimizationCriterion",
+    "FromDate",
+    "ToDate",
+    "ForwardMode",
+    "ForwardDate",
+    "Report",
+    "ReplaceReport",
+    "ShutdownTerminal",
+    "Deposit",
+    "Currency",
+    "Leverage",
+    "UseLocal",
+    "UseRemote",
+    "UseCloud",
+    "Visual",
+    "Port",
+)
+_STARTUP_INI_KEYS = (
+    "Script",
+    "ScriptParameters",
+    "Symbol",
+    "Period",
+    "Template",
+    "Expert",
+    "ExpertParameters",
+    "ShutdownTerminal",
+)
+
+
+def write_ini(
+    path: Path,
+    cfg: dict[str, Any],
+    *,
+    startup: dict[str, Any] | None = None,
+) -> None:
+    """Write a terminal ``/config`` ini.
+
+    When ``startup`` is ``None``, output is a ``[Tester]`` section only (legacy
+    byte-identical). When ``startup`` is set and ``cfg`` is empty, only
+    ``[StartUp]`` is written (script prefetch launches). Both may be present.
+    """
+    lines: list[str] = []
+    if startup is None or cfg:
+        lines.append("[Tester]")
+        for key in _TESTER_INI_KEYS:
+            value = cfg.get(key)
+            if value not in (None, ""):
+                lines.append(f"{key}={value}")
+    if startup is not None:
+        if lines:
+            lines.append("")
+        lines.append("[StartUp]")
+        for key in _STARTUP_INI_KEYS:
+            value = startup.get(key)
+            if value not in (None, ""):
+                lines.append(f"{key}={value}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def compile_mql5(*, source_path: Path, editor: Path, log_path: Path) -> Path:
+    """Compile ``source_path`` with MetaEditor; return the fresh ``.ex5`` path."""
+    compiled_path = source_path.with_suffix(".ex5")
+    compiled_path.unlink(missing_ok=True)
+    log_path.unlink(missing_ok=True)
+    if not editor.is_file():
+        raise FileNotFoundError(f"MetaEditor not found beside terminal: {editor}")
+    started_at = time.time()
+    subprocess.run(
+        [str(editor), f"/compile:{source_path}", f"/log:{log_path}"],
+        cwd=str(editor.parent),
+        timeout=180,
+        check=False,
+    )
+    if not log_path.is_file():
+        raise RuntimeError(f"MetaEditor did not produce a compile log: {log_path}")
+    log_bytes = log_path.read_bytes()
+    log = log_bytes.decode(
+        "utf-16" if log_bytes.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig",
+        errors="replace",
+    )
+    if (
+        "Result: 0 errors" not in log
+        or not compiled_path.is_file()
+        or compiled_path.stat().st_mtime + 2.0 < started_at
+    ):
+        raise RuntimeError(f"MQL5 compilation failed: {log_path}")
+    return compiled_path
 
 
 def _image_running(image_name: str) -> bool:
@@ -423,8 +486,13 @@ def ensure_terminal_available() -> None:
     assert_local_tester_port_free()
 
 
-def _minimize_windows_for_pid(pid: int) -> None:
-    """Minimize visible windows owned by ``pid`` (no-op off Windows)."""
+def _maximize_and_focus_windows_for_pid(
+    pid: int,
+    *,
+    attempts: int = 30,
+    delay_sec: float = 0.1,
+) -> None:
+    """Maximize and focus visible windows owned by ``pid`` (no-op off Windows)."""
     if sys.platform != "win32" or pid <= 0:
         return
     import ctypes
@@ -432,40 +500,43 @@ def _minimize_windows_for_pid(pid: int) -> None:
 
     user32 = ctypes.windll.user32
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def _enum(hwnd: int, _lparam: int) -> bool:
-        proc_id = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
-        if proc_id.value == pid and user32.IsWindowVisible(hwnd):
-            user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
-        return True
+    for _ in range(max(1, attempts)):
+        found: list[int] = []
 
-    user32.EnumWindows(_enum, 0)
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum(hwnd: int, _lparam: int) -> bool:
+            proc_id = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+            if proc_id.value == pid and user32.IsWindowVisible(hwnd):
+                found.append(hwnd)
+                user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            return True
+
+        user32.EnumWindows(_enum, 0)
+        if found:
+            return
+        time.sleep(delay_sec)
 
 
 def start_terminal(
     cmd: list[str],
     *,
     cwd: str | Path,
-    show_window: bool = True,
 ) -> subprocess.Popen[Any]:
-    """Launch terminal64 after ensuring no unmanaged instance is blocking.
-
-    ``show_window=False`` starts minimized (SW_SHOWMINNOACTIVE). Used for
-    in-terminal Model=4 single tests, which freeze the MT5 UI until ticks finish.
-    """
+    """Launch terminal64 maximized and focused after ensuring no unmanaged instance."""
     global _managed_terminal
     ensure_terminal_available()
     popen_kwargs: dict[str, Any] = {"cwd": str(cwd)}
-    if sys.platform == "win32" and not show_window:
+    if sys.platform == "win32":
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = SW_SHOWMINNOACTIVE
+        startupinfo.wShowWindow = SW_SHOWMAXIMIZED
         popen_kwargs["startupinfo"] = startupinfo
     proc = subprocess.Popen(cmd, **popen_kwargs)
     _managed_terminal = proc
-    if not show_window:
-        _minimize_windows_for_pid(proc.pid)
+    _maximize_and_focus_windows_for_pid(proc.pid)
     return proc
 
 

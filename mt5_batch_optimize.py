@@ -35,6 +35,7 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, asdict, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -76,6 +77,7 @@ from mt5_tester_runtime import (
     wait_for_terminal_exit,
     write_ini,
 )
+from mt5_tick_prefetch import ensure_ticks
 from mt5_opt_report import (
     ColumnMapping,
     ColumnOverrides,
@@ -634,6 +636,147 @@ def top_per_symbol(cands: list[Candidate], top_n: int) -> list[Candidate]:
     return chosen
 
 
+# Model=4 often cancels the preliminary tick download when the broker socket
+# drops mid-sync; a short retry usually recovers without operator intervention.
+_BACKTEST_TICK_DOWNLOAD_EXTRA_ATTEMPTS = 2
+_BACKTEST_TICK_DOWNLOAD_RETRY_PAUSE_SEC = 2.0
+_TESTER_LOG_TAIL_BYTES = 256_000
+_TICK_DOWNLOAD_CANCEL_MARKERS = (
+    "history ticks canceled",
+    "no history data",
+)
+_TESTER_LOG_TIME_RE = re.compile(r"\t(\d{2}):(\d{2}):(\d{2})\.(\d{3})\t")
+_EMPTY_STUB_HINT_PORT = (
+    "Usually localhost:3000 is occupied (often `pnpm dev` / Next.js) so MT5 "
+    "local tester agents fail with 'tester agent authorization error' — stop "
+    "that process, or run python mt5_stop.py, and retry."
+)
+_EMPTY_STUB_HINT_TICK_DOWNLOAD = (
+    "MT5 cancelled the history-ticks download (Tester log: "
+    "'history ticks canceled' / 'no history data'), usually because the broker "
+    "connection dropped mid-sync — rescan access servers (prefer a low-ping "
+    "server), check VPN/network, then retry."
+)
+
+
+def tester_log_path_for_day(data_dir: Path, day: date | None = None) -> Path:
+    """Path to ``<data_dir>/Tester/logs/YYYYMMDD.log`` for ``day`` (local today)."""
+    log_day = day if day is not None else date.today()
+    return data_dir / "Tester" / "logs" / f"{log_day.strftime('%Y%m%d')}.log"
+
+
+def read_utf16le_log_tail(path: Path, *, max_bytes: int = _TESTER_LOG_TAIL_BYTES) -> str:
+    """Read the trailing bytes of an MT5 UTF-16LE log without loading the whole file."""
+    if not path.is_file():
+        return ""
+    size = path.stat().st_size
+    if size <= 0:
+        return ""
+    read_size = min(size, max(0, max_bytes))
+    if read_size % 2:
+        read_size -= 1
+    if read_size <= 0:
+        return ""
+    with path.open("rb") as handle:
+        if size > read_size:
+            start = size - read_size
+            # Keep UTF-16LE code-unit alignment relative to file start (BOM at 0).
+            if start % 2:
+                start += 1
+                read_size = size - start
+            if read_size <= 0:
+                return ""
+            handle.seek(start)
+            raw = handle.read(read_size)
+            text = raw.decode("utf-16-le", errors="replace")
+            # Drop the first partial line from a mid-file seek.
+            nl = text.find("\n")
+            if nl != -1:
+                text = text[nl + 1 :]
+        else:
+            raw = handle.read(read_size)
+            if raw.startswith(b"\xff\xfe"):
+                text = raw[2:].decode("utf-16-le", errors="replace")
+            elif raw.startswith(b"\xfe\xff"):
+                text = raw[2:].decode("utf-16-be", errors="replace")
+            else:
+                text = raw.decode("utf-16-le", errors="replace")
+    return text.replace("\x00", "")
+
+
+def _tester_log_line_epoch(line: str, log_day: date) -> float | None:
+    match = _TESTER_LOG_TIME_RE.search(line)
+    if not match:
+        return None
+    hour, minute, second, millis = (int(part) for part in match.groups())
+    try:
+        return datetime(
+            log_day.year,
+            log_day.month,
+            log_day.day,
+            hour,
+            minute,
+            second,
+            millis * 1000,
+        ).timestamp()
+    except ValueError:
+        return None
+
+
+def log_shows_tick_download_cancel(
+    data_dir: Path,
+    *,
+    started_at: float,
+    max_bytes: int = _TESTER_LOG_TAIL_BYTES,
+    log_path: Path | None = None,
+) -> bool:
+    """True if Tester log after ``started_at`` shows a cancelled tick download.
+
+    Looks for MT5 markers ``history ticks canceled`` / ``no history data``.
+    ``log_path`` overrides the default day file (tests).
+    """
+    path = log_path if log_path is not None else tester_log_path_for_day(data_dir)
+    if not path.is_file():
+        return False
+    stem = path.stem
+    try:
+        log_day = date(int(stem[0:4]), int(stem[4:6]), int(stem[6:8]))
+    except (TypeError, ValueError):
+        log_day = date.today()
+    # Small FS/clock skew so we do not miss the first post-start lines.
+    cutoff = started_at - 2.0
+    for line in read_utf16le_log_tail(path, max_bytes=max_bytes).splitlines():
+        folded = line.casefold()
+        if not any(marker in folded for marker in _TICK_DOWNLOAD_CANCEL_MARKERS):
+            continue
+        line_epoch = _tester_log_line_epoch(line, log_day)
+        if line_epoch is None or line_epoch >= cutoff:
+            return True
+    return False
+
+
+def empty_stub_report_message(
+    *,
+    report_path: Path,
+    deposit: float | None,
+    bars: float | None,
+    trades: float | None,
+    expected: float,
+    tick_download_cancelled: bool = False,
+) -> str:
+    """Human-readable empty-stub error; cause-specific hint when known."""
+    base = (
+        f"Empty MT5 backtest stub report (deposit={deposit}, bars={bars}, "
+        f"trades={trades}; expected deposit≈{expected}): {report_path}"
+    )
+    hint = (
+        _EMPTY_STUB_HINT_TICK_DOWNLOAD
+        if tick_download_cancelled
+        else _EMPTY_STUB_HINT_PORT
+    )
+    return f"{base}. {hint}"
+
+
 def run_single_backtest(
     *,
     terminal: Path,
@@ -654,7 +797,18 @@ def run_single_backtest(
     timeout_seconds: float,
     execution_mode: int = -1,
     max_tester_memory_mb: int | None = None,
+    extra_tick_symbols: list[str] | None = None,
 ) -> Path:
+    if model == 4:
+        ensure_ticks(
+            terminal=terminal,
+            install_dir=install_dir,
+            data_dir=data_dir,
+            portable=portable,
+            symbols=[symbol, *(extra_tick_symbols or [])],
+            from_date=from_date,
+            to_date=to_date,
+        )
     reports_dir = work_dir / "reports"
     configs_dir = work_dir / "configs"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -668,13 +822,7 @@ def run_single_backtest(
         stem=stem,
         prefer_short_path=True,
     )
-    # Drop stale artifacts so we never read a previous run's 0% DD report.
-    clear_report_artifacts(report_base)
-    # Also clear the staging mirror path if short-path redirected away from it.
     staging_mirror = reports_dir / stem
-    if staging_mirror.resolve() != report_base.resolve():
-        clear_report_artifacts(staging_mirror)
-    started_at = time.time()
     ini_path = configs_dir / f"{stem}.ini"
     cfg = {
         "Expert": expert,
@@ -703,80 +851,120 @@ def run_single_backtest(
     if portable:
         cmd.append("/portable")
     cmd.append(f"/config:{ini_path}")
-    # Model=4 runs in the terminal UI thread and freezes the window; keep
-    # Optimization=0 (HTML Calmar/deals report) but start minimized.
-    proc = start_terminal(cmd, cwd=install_dir, show_window=model != 4)
-    timed_out = False
-    memory_exceeded = False
-    monitor_error: RuntimeError | None = None
-    try:
-        if max_tester_memory_mb is None:
-            proc.wait(timeout=timeout_seconds)
-        else:
-            deadline = time.monotonic() + timeout_seconds
-            while True:
-                try:
-                    proc.wait(timeout=min(2.0, max(0.01, deadline - time.monotonic())))
-                    break
-                except subprocess.TimeoutExpired:
+
+    attempts = 1 + _BACKTEST_TICK_DOWNLOAD_EXTRA_ATTEMPTS
+    last_stub_error: RuntimeError | None = None
+    for attempt in range(attempts):
+        # Drop stale artifacts so we never read a previous run's 0% DD report.
+        clear_report_artifacts(report_base)
+        # Also clear the staging mirror path if short-path redirected away from it.
+        if staging_mirror.resolve() != report_base.resolve():
+            clear_report_artifacts(staging_mirror)
+        started_at = time.time()
+        # Optimization=0 keeps the HTML Calmar/deals report; window is maximized.
+        proc = start_terminal(cmd, cwd=install_dir)
+        timed_out = False
+        memory_exceeded = False
+        monitor_error: RuntimeError | None = None
+        try:
+            if max_tester_memory_mb is None:
+                proc.wait(timeout=timeout_seconds)
+            else:
+                deadline = time.monotonic() + timeout_seconds
+                while True:
                     try:
-                        if mt5_tester_memory_mb() > max_tester_memory_mb:
-                            memory_exceeded = True
-                            break
-                    except RuntimeError as error:
-                        monitor_error = error
+                        proc.wait(
+                            timeout=min(2.0, max(0.01, deadline - time.monotonic()))
+                        )
                         break
-                    if time.monotonic() >= deadline:
-                        raise
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    if timed_out or memory_exceeded or monitor_error is not None:
-        proc.kill()
-        try:
-            proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            if mt5_tester_memory_mb() > max_tester_memory_mb:
+                                memory_exceeded = True
+                                break
+                        except RuntimeError as error:
+                            monitor_error = error
+                            break
+                        if time.monotonic() >= deadline:
+                            raise
         except subprocess.TimeoutExpired:
-            pass
-        force_kill_terminal64()
-    # ShutdownTerminal=1 should exit; if our managed UI hangs, force-kill that leftover.
-    wait_for_terminal_exit(force_kill=True)
-    if monitor_error is not None:
-        raise monitor_error
-    if memory_exceeded:
-        raise RuntimeError(
-            f"MT5 portfolio tester exceeded {max_tester_memory_mb} MB memory budget"
-        )
-    if timed_out:
-        raise RuntimeError(
-            f"MT5 backtest timed out after {timeout_seconds:.0f}s: {symbol} {timeframe} model={model}"
-        )
-    try:
-        report_path = resolve_report_path(report_base)
-    except FileNotFoundError:
-        # Optimization jobs already accept nonzero exit when a report exists
-        # (done_with_nonzero_exit). Match that for validation backtests.
-        if proc.returncode != 0:
+            timed_out = True
+        if timed_out or memory_exceeded or monitor_error is not None:
+            proc.kill()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+            force_kill_terminal64()
+        # ShutdownTerminal=1 should exit; if our managed UI hangs, force-kill that leftover.
+        wait_for_terminal_exit(force_kill=True)
+        if monitor_error is not None:
+            raise monitor_error
+        if memory_exceeded:
             raise RuntimeError(
-                f"MT5 backtest exited with code {proc.returncode}: "
-                f"{symbol} {timeframe} model={model}"
-            ) from None
-        raise
-    try:
-        # Allow small FS timestamp skew on Windows.
-        if report_path.stat().st_mtime + 2.0 < started_at:
-            raise RuntimeError(
-                f"Stale backtest report not replaced by MT5: {report_path}"
+                f"MT5 portfolio tester exceeded {max_tester_memory_mb} MB memory budget"
             )
-    except OSError as exc:
-        raise RuntimeError(f"Could not stat backtest report: {report_path}") from exc
-    # Copy short-path report beside the staging work dir for operator inspection.
-    if report_path.resolve() != (reports_dir / (stem + report_path.suffix)).resolve():
+        if timed_out:
+            raise RuntimeError(
+                f"MT5 backtest timed out after {timeout_seconds:.0f}s: "
+                f"{symbol} {timeframe} model={model}"
+            )
         try:
-            dest = reports_dir / report_path.name
-            shutil.copy2(report_path, dest)
-        except OSError:
-            pass
-    assert_backtest_report_usable(report_path, expected_deposit=deposit)
-    return report_path
+            report_path = resolve_report_path(report_base)
+        except FileNotFoundError:
+            # Optimization jobs already accept nonzero exit when a report exists
+            # (done_with_nonzero_exit). Match that for validation backtests.
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"MT5 backtest exited with code {proc.returncode}: "
+                    f"{symbol} {timeframe} model={model}"
+                ) from None
+            raise
+        try:
+            # Allow small FS timestamp skew on Windows.
+            if report_path.stat().st_mtime + 2.0 < started_at:
+                raise RuntimeError(
+                    f"Stale backtest report not replaced by MT5: {report_path}"
+                )
+        except OSError as exc:
+            raise RuntimeError(f"Could not stat backtest report: {report_path}") from exc
+        # Copy short-path report beside the staging work dir for operator inspection.
+        if report_path.resolve() != (reports_dir / (stem + report_path.suffix)).resolve():
+            try:
+                dest = reports_dir / report_path.name
+                shutil.copy2(report_path, dest)
+            except OSError:
+                pass
+        try:
+            assert_backtest_report_usable(report_path, expected_deposit=deposit)
+            return report_path
+        except RuntimeError as exc:
+            message = str(exc)
+            if "Empty MT5 backtest stub report" not in message:
+                raise
+            tick_cancelled = log_shows_tick_download_cancel(
+                data_dir, started_at=started_at
+            )
+            if not tick_cancelled:
+                raise
+            # Keep the parsed deposit/bars/trades prefix; swap the cause hint.
+            prefix = message.split(". Usually localhost:", 1)[0]
+            last_stub_error = RuntimeError(
+                f"{prefix}. {_EMPTY_STUB_HINT_TICK_DOWNLOAD}"
+            )
+            if attempt + 1 < attempts:
+                print(
+                    f"    tick download cancelled (attempt {attempt + 1}/{attempts}); "
+                    f"retrying in {_BACKTEST_TICK_DOWNLOAD_RETRY_PAUSE_SEC:.0f}s"
+                )
+                time.sleep(_BACKTEST_TICK_DOWNLOAD_RETRY_PAUSE_SEC)
+                continue
+            raise last_stub_error from None
+    if last_stub_error is not None:
+        raise last_stub_error
+    raise RuntimeError(
+        f"MT5 backtest failed without a report: {symbol} {timeframe} model={model}"
+    )
 
 
 def extract_backtest_stat(report_path: Path, label: str) -> float:
@@ -838,21 +1026,18 @@ def assert_backtest_report_usable(report_path: Path, *, expected_deposit: str) -
         or (bars is not None and bars <= 0)
         or (trades is not None and trades <= 0 and (deposit is None or deposit <= 0))
     )
-    if stub:
+    if stub or (
+        deposit is not None and expected > 0 and abs(deposit - expected) > 0.5
+    ):
         raise RuntimeError(
-            f"Empty MT5 backtest stub report (deposit={deposit}, bars={bars}, "
-            f"trades={trades}; expected deposit≈{expected}): {report_path}. "
-            "Usually localhost:3000 is occupied (often `pnpm dev` / Next.js) so MT5 "
-            "local tester agents fail with 'tester agent authorization error' — stop "
-            "that process, or run python mt5_stop.py, and retry."
-        )
-    if deposit is not None and expected > 0 and abs(deposit - expected) > 0.5:
-        raise RuntimeError(
-            f"Empty MT5 backtest stub report (deposit={deposit}, bars={bars}, "
-            f"trades={trades}; expected deposit≈{expected}): {report_path}. "
-            "Usually localhost:3000 is occupied (often `pnpm dev` / Next.js) so MT5 "
-            "local tester agents fail with 'tester agent authorization error' — stop "
-            "that process, or run python mt5_stop.py, and retry."
+            empty_stub_report_message(
+                report_path=report_path,
+                deposit=deposit,
+                bars=bars,
+                trades=trades,
+                expected=expected,
+                tick_download_cancelled=False,
+            )
         )
 
 
@@ -2357,6 +2542,16 @@ def _run_batch_jobs(
             param_file=job.param_file,
             report_stem=job.report_stem,
         )
+        if str(args.model) == "4":
+            ensure_ticks(
+                terminal=terminal,
+                install_dir=install_dir,
+                data_dir=data_dir,
+                portable=bool(args.portable),
+                symbols=[job.symbol],
+                from_date=args.from_date,
+                to_date=args.to_date,
+            )
         ensure_terminal_available()
         started = time.time()
         proc = start_terminal(cmd, cwd=install_dir)

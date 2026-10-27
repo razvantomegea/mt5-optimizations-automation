@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from mt5_env import load_repo_env
@@ -75,8 +79,44 @@ class PositionRelayOptimizerApi:
             return []
         return favorites
 
-    def upsert_portfolio(self, portfolio: dict[str, Any]) -> None:
-        self._request("PUT", "/api/optimizer/portfolio", body=portfolio)
+    def upsert_portfolio(self, portfolio: dict[str, Any]) -> str | None:
+        response = self._request("PUT", "/api/optimizer/portfolio", body=portfolio)
+        generated_at = response.get("generatedAt")
+        return generated_at if isinstance(generated_at, str) else None
+
+    def upload_portfolio_sample(
+        self,
+        *,
+        portfolio_id: str,
+        ex5_path: Path,
+        meta: dict[str, Any],
+        portfolio_generated_at: str,
+    ) -> None:
+        """Attest and upload an operator-built sample for one portfolio snapshot."""
+        secret = os.environ.get("BACKTEST_SAMPLE_SIGNING_SECRET", "").strip()
+        if len(secret.encode("utf-8")) < 32:
+            raise RuntimeError("Operator Backtest Sample signing secret is not configured")
+        data = ex5_path.read_bytes()
+        signed_payload = json.dumps(
+            {
+                "userId": self._user_id,
+                "portfolioId": portfolio_id,
+                "portfolioGeneratedAt": portfolio_generated_at,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "meta": meta,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        body: dict[str, Any] = {
+            "contentBase64": base64.b64encode(data).decode("ascii"),
+            "signedPayload": signed_payload,
+            "signature": hmac.new(
+                secret.encode("utf-8"), signed_payload.encode("utf-8"), hashlib.sha256
+            ).hexdigest(),
+        }
+        self._request("PUT", "/api/optimizer/portfolio/sample", body=body)
 
     def clear_portfolio(
         self,

@@ -22,6 +22,10 @@ def _copy_set_file(set_file: Path, favorites_dir: Path) -> Path:
     dest_set_dir = favorites_dir / "sets"
     dest_set_dir.mkdir(parents=True, exist_ok=True)
     dest_set = dest_set_dir / set_file.name
+    # Favorites-only strategies resolve to the destination itself; copying a
+    # file onto itself raises WinError 32 on Windows.
+    if set_file.resolve() == dest_set.resolve():
+        return dest_set
     shutil.copy2(set_file, dest_set)
     return dest_set
 

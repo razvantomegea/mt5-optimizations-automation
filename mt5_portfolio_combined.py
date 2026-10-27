@@ -8,10 +8,10 @@ import math
 import os
 import re
 import shutil
-import subprocess
+import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from mt5_portfolio_ea_generator import canonical_ea_revision, generate_portfolio
 from mt5_portfolio_manifest import PortfolioManifest
 from mt5_portfolio_merge import resolve_favorite_company_for_portfolio
 from mt5_set_files import resolve_mt5_data_dir
+from mt5_tester_runtime import compile_mql5
 from mt5_workspace import PACKAGE_ROOT
 
 
@@ -45,6 +46,31 @@ class CombinedPortfolioResult:
     payload: dict[str, Any]
     summary: dict[str, Any]
     report_path: Path
+    sample_ex5_path: Path | None = None
+    sample_meta: dict[str, Any] | None = None
+
+
+def _build_sample_meta(
+    *,
+    manifest: PortfolioManifest,
+    cutoff: date,
+    chart_symbol: str,
+    chart_timeframe: str,
+    server_utc_offset_minutes: int,
+) -> dict[str, Any]:
+    symbols = sorted({strategy.symbol for strategy in manifest.strategies})
+    return {
+        "cutoffDate": cutoff.isoformat(),
+        "canonicalEaRevision": canonical_ea_revision(),
+        "chartSymbol": chart_symbol,
+        "chartTimeframe": chart_timeframe,
+        "fromDate": manifest.from_date.replace(".", "-"),
+        "deposit": manifest.deposit,
+        "currency": manifest.currency,
+        "leverage": manifest.leverage,
+        "symbols": symbols,
+        "serverUtcOffsetMinutes": server_utc_offset_minutes,
+    }
 
 
 def _report_number(metrics: dict[str, str], label: str) -> float:
@@ -230,33 +256,13 @@ def run_combined_portfolio(manifest: PortfolioManifest) -> CombinedPortfolioResu
         ),
         encoding="utf-8",
     )
-    compiled_path = source_path.with_suffix(".ex5")
-    log_path = build_dir / "compile.log"
-    compiled_path.unlink(missing_ok=True)
-    log_path.unlink(missing_ok=True)
     editor = terminal.with_name("MetaEditor64.exe")
-    if not editor.is_file():
-        raise FileNotFoundError(f"MetaEditor not found beside terminal: {editor}")
     started_at = time.time()
-    subprocess.run(
-        [str(editor), f"/compile:{source_path}", f"/log:{log_path}"],
-        cwd=str(terminal.parent),
-        timeout=180,
-        check=False,
+    compiled_path = compile_mql5(
+        source_path=source_path,
+        editor=editor,
+        log_path=build_dir / "compile.log",
     )
-    if not log_path.is_file():
-        raise RuntimeError("MetaEditor did not produce a combined portfolio compile log")
-    log_bytes = log_path.read_bytes()
-    log = log_bytes.decode(
-        "utf-16" if log_bytes.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig",
-        errors="replace",
-    )
-    if (
-        "Result: 0 errors" not in log
-        or not compiled_path.is_file()
-        or compiled_path.stat().st_mtime + 2.0 < started_at
-    ):
-        raise RuntimeError(f"Combined portfolio EA compilation failed: {log_path}")
     expert_name = f"{name}.ex5"
     shutil.copy2(compiled_path, data_dir / "MQL5" / "Experts" / expert_name)
     tester_set = data_dir / "MQL5" / "Profiles" / "Tester" / f"{name}.set"
@@ -288,6 +294,9 @@ def run_combined_portfolio(manifest: PortfolioManifest) -> CombinedPortfolioResu
         portable=portable,
         timeout_seconds=60 * 60 * 12,
         max_tester_memory_mb=int(os.environ.get("MT5_PORTFOLIO_MEMORY_LIMIT_MB", "32768")),
+        extra_tick_symbols=[
+            strategy.symbol for strategy in manifest.strategies
+        ],
     )
     if not export_path.is_file() or export_path.stat().st_mtime + 2.0 < started_at:
         raise ValueError("Combined tester did not write a fresh equity export")
@@ -300,8 +309,52 @@ def run_combined_portfolio(manifest: PortfolioManifest) -> CombinedPortfolioResu
         learned = _report_company(preview_metrics)
         if learned is not None:
             record_server_company(terminal_server, learned)
-    return parse_combined_portfolio_result(
+    result = parse_combined_portfolio_result(
         manifest=manifest,
         report_path=report_path,
         export_path=export_path,
+    )
+    sample_ex5_path: Path | None = None
+    sample_meta: dict[str, Any] | None = None
+    try:
+        signing_secret = os.environ.get("BACKTEST_SAMPLE_SIGNING_SECRET", "").strip()
+        if len(signing_secret.encode("utf-8")) < 32:
+            raise ValueError("operator Backtest Sample signing secret is not configured")
+        cutoff = datetime.now(timezone.utc).date()
+        offset_raw = os.environ.get("BACKTEST_SAMPLE_SERVER_UTC_OFFSET_MINUTES", "").strip()
+        if not offset_raw:
+            raise ValueError("BACKTEST_SAMPLE_SERVER_UTC_OFFSET_MINUTES is required")
+        server_utc_offset_minutes = int(offset_raw)
+        sample_name = f"PositionRelayPortfolioSample_{fingerprint}"
+        sample_source = build_dir / f"{sample_name}.mq5"
+        sample_source.write_text(
+            generate_portfolio_ea(
+                manifest,
+                sets_dir=DEFAULT_FAVORITES_DIR / "sets",
+                export_file=f"{sample_name}_equity.json",
+                sample_cutoff=cutoff,
+                sample_server_utc_offset_minutes=server_utc_offset_minutes,
+            ),
+            encoding="utf-8",
+        )
+        sample_ex5_path = compile_mql5(
+            source_path=sample_source,
+            editor=editor,
+            log_path=build_dir / "sample_compile.log",
+        )
+        sample_meta = _build_sample_meta(
+            manifest=manifest,
+            cutoff=cutoff,
+            chart_symbol=chart_strategy.symbol,
+            chart_timeframe=chart_strategy.timeframe,
+            server_utc_offset_minutes=server_utc_offset_minutes,
+        )
+    except Exception as exc:  # noqa: BLE001 — sample must not fail verification
+        print(f"[portfolio] backtest sample compile skipped: {exc}", file=sys.stderr)
+    return CombinedPortfolioResult(
+        payload=result.payload,
+        summary=result.summary,
+        report_path=result.report_path,
+        sample_ex5_path=sample_ex5_path,
+        sample_meta=sample_meta,
     )

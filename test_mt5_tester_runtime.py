@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from mt5_tester_runtime import (
-    SW_SHOWMINNOACTIVE,
+    SW_SHOWMAXIMIZED,
     clear_report_artifacts,
     mt5_tester_memory_mb,
     resolve_report_path,
@@ -91,7 +91,7 @@ def test_build_tester_report_target_prefer_short_avoids_dotdot(
     assert len(rel) < 180
 
 
-def test_real_tick_terminal_starts_minimized_without_activation(tmp_path: Path) -> None:
+def test_terminal_launch_starts_maximized_and_focused(tmp_path: Path) -> None:
     proc = MagicMock()
     proc.pid = 4242
     proc.poll.return_value = None
@@ -103,41 +103,23 @@ def test_real_tick_terminal_starts_minimized_without_activation(tmp_path: Path) 
             "mt5_tester_runtime.reap_foreign_listeners_on_local_tester_port",
             return_value=[],
         ),
+        patch("mt5_tester_runtime._maximize_and_focus_windows_for_pid") as focus,
         patch("mt5_tester_runtime.subprocess.Popen", return_value=proc) as popen,
     ):
         try:
-            started = start_terminal(["terminal64.exe"], cwd=tmp_path, show_window=False)
+            started = start_terminal(["terminal64.exe"], cwd=tmp_path)
         finally:
             stop_managed_terminal()
     assert started is proc
     kwargs = popen.call_args.kwargs
     if sys.platform == "win32":
         info = kwargs["startupinfo"]
-        assert info.wShowWindow == SW_SHOWMINNOACTIVE
+        assert info.wShowWindow == SW_SHOWMAXIMIZED
         assert info.dwFlags & subprocess.STARTF_USESHOWWINDOW
+        focus.assert_called_once_with(4242)
     else:
         assert "startupinfo" not in kwargs
-
-
-def test_default_terminal_launch_leaves_window_visible(tmp_path: Path) -> None:
-    proc = MagicMock()
-    proc.pid = 4242
-    proc.poll.return_value = 0
-    with (
-        patch("mt5_tester_runtime._image_running", return_value=False),
-        patch("mt5_tester_runtime._listener_images_on_port", return_value=[]),
-        patch("mt5_tester_runtime.free_local_tester_ports", return_value=[]),
-        patch(
-            "mt5_tester_runtime.reap_foreign_listeners_on_local_tester_port",
-            return_value=[],
-        ),
-        patch("mt5_tester_runtime.subprocess.Popen", return_value=proc) as popen,
-    ):
-        try:
-            start_terminal(["terminal64.exe"], cwd=tmp_path)
-        finally:
-            stop_managed_terminal()
-    assert "startupinfo" not in popen.call_args.kwargs
+        focus.assert_called_once_with(4242)
 
 
 def test_force_kill_terminal64_kills_metatester_agents() -> None:
