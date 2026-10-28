@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest-work*/
+.env
+.env.local
+.env.*
+!.env.example
+
+# Local operator-only (not part of package surface)
+restart_pc.bat
+
+# EA-specific optimization grids — keep locally, never commit
+SetFiles/**
+!SetFiles/.gitkeep
+configs/**
+reports/**
+generated_configs/**
+skip_robustness/**
+validate_staging/**
+mt5_batch_runs.csv
