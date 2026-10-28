@@ -20,13 +20,15 @@ The setup panel and `scripts/setfiles-sync.mjs` use the same root: `C:\PositionR
 | Host path            | Container path   | Mode       | Contents                                                                                     |
 | -------------------- | ---------------- | ---------- | -------------------------------------------------------------------------------------------- |
 | `optimizer.env`      | (`--env-file`)   | read once  | Subscriber variables; template [`optimizer.env.example`](optimizer.env.example)              |
+| `operator.env`       | (`--env-file`)   | read once  | Operator-only variables; template [`operator.env.example`](operator.env.example)             |
 | `Experts\`           | `/data/Experts`  | read-only  | Compiled `.ex5`; copied into `MQL5/Experts` on every start                                   |
 | `SetFiles\`          | `/data/SetFiles` | read-only  | Grids at `SetFiles\Classic\<timeframe>\<grid>.set`                                           |
 | `Broker\servers.dat` | `/data/Broker`   | read-only  | Broker server list from a working MT5 terminal; copied into the MT5 `config` folder on start |
+| `PortfolioSource\`   | `/opt/eas`       | read-only  | Operator EA `.mq5` + `include/*.mqh` for portfolio builds / compile-at-boot                  |
 | `reports\`           | `/data/reports`  | read/write | Optimization reports, `Best/` and `Favorites/`                                               |
 | (named volume)       | `/data`          | read/write | `positionrelay-mt5`: MT5 program, tick history, tester cache                                 |
 
-`pnpm setfiles:sync` (monorepo root) copies `EAs/SetFiles` into the host `SetFiles\` folder, keeps grids that are not in the repo, and backs up replaced files under `.setfiles-sync-backups\`. `pnpm setfiles:sync:check` reports differences without writing. Repo grids are never baked into the image.
+From the monorepo root, `pnpm optimizer:prepare` stages that host folder for operators: copies this package's `optimizer.env` and `operator.env`, runs `pnpm setfiles:sync`, copies the EA source into `PortfolioSource\`, ensures `Experts\<EA>.ex5` (reuses a current MT5 Experts binary or compiles with MetaEditor), and copies `Broker\servers.dat` from the local MT5 data folder when the host copy is missing. EA stem comes from `MT5_EXPERT` / `PORTFOLIO_EA` (default `TrendReversal`). `pnpm setfiles:sync` alone still syncs only grids and keeps custom host files; `pnpm setfiles:sync:check` reports differences without writing. Repo grids are never baked into the image.
 
 ## Release and publish flow
 
@@ -106,7 +108,13 @@ Dashboard runs use the `Classic` strategy, so grids must be at `SetFiles/Classic
 
 ### Portfolio building
 
-`mt5_portfolio_favorites.py` inlines the portfolio EA source (`PORTFOLIO_EA`, default the `MT5_EXPERT` stem) and its local `include/*.mqh` files. Verified metrics need that source to hash to `lib/optimizations/canonical-ea-revision.json`, so portfolio building supports only the canonical EA and requires its source (a compiled `.ex5` is not enough). The public image does not ship it. Operators mount it at `/opt/eas` (or set `EAS_SRC`); without it the command fails with an explicit "source not available" error. Subscribers running their own `.ex5` can optimize, validate, and favorite, but not build portfolios.
+`mt5_portfolio_favorites.py` inlines the portfolio EA source (`PORTFOLIO_EA`, default the `MT5_EXPERT` stem) and its local `include/*.mqh` files. Verified metrics need that source to hash to `lib/optimizations/canonical-ea-revision.json`, so portfolio building supports only the canonical EA and requires its source (a compiled `.ex5` is not enough). The public image does not ship it. Operators place the supported `<EA>.mq5` and `include/*.mqh` in a host `PortfolioSource` folder, then add a read-only source mount immediately before the image name in the dashboard's Docker start command:
+
+```powershell
+-v C:\PositionRelay\optimizer\PortfolioSource:/opt/eas:ro `
+```
+
+On Linux or Intel macOS, use `-v "$HOME/PositionRelay/optimizer/PortfolioSource:/opt/eas:ro" \` instead. Recreate the container so the mount takes effect. Without the source, the portfolio command fails with an explicit "source not available" error. Subscribers running their own `.ex5` can optimize, validate, and favorite, but not build portfolios.
 
 ### Container CLI helpers
 
@@ -163,9 +171,9 @@ For engineers working in this monorepo package folder (not the subscriber path).
 
 1. Open a terminal in this package folder.
 2. `pip install -r requirements.txt`
-3. Copy [`optimizer.env.example`](optimizer.env.example) to `.env` and set `POSITIONRELAY_USER_ID` + `MT5_EXPERT`. For operator-only settings, copy [`operator.env.example`](operator.env.example) to `operator.env`.
-4. From the monorepo root, run `pnpm setfiles:sync` to copy repo grids into the optimizer host folder, or set `MT5_SET_DIR` to your own grid folder (see layouts below).
-5. Install your EA in MetaTrader 5 (`File → Open Data Folder → MQL5\Experts`).
+3. Copy [`optimizer.env.example`](optimizer.env.example) to `optimizer.env` and [`operator.env.example`](operator.env.example) to `operator.env` in this package folder (both required). Set `POSITIONRELAY_USER_ID` + `MT5_EXPERT` in `optimizer.env`. For native Python scripts in this folder, also copy `optimizer.env` to `.env` (see [Env files](#env-files)).
+4. From the monorepo root, run `pnpm optimizer:prepare` to stage `C:\PositionRelay\optimizer` (copies those env files, plus SetFiles, PortfolioSource, Experts `.ex5`, Broker). Or run `pnpm setfiles:sync` alone for grids, and set `MT5_SET_DIR` for a custom grid folder (see layouts below).
+5. Install your EA in MetaTrader 5 (`File → Open Data Folder → MQL5\Experts`) when running natively outside Docker.
 6. Run `python mt5_heartbeat.py` so the dashboard controls this machine.
 
 Scripts load `.env.local`, `.env` and `operator.env` from this folder (see [Env files](#env-files)).
