@@ -250,7 +250,7 @@ Restrict runs with `--strategies Classic` (nested) or `--strategies Default` (fl
 | `MT5_SKIP_MONTH_INPUT`                      | `operator.env`  | No       | Skip-month input name (default: `SKIP_MONTH`)                                                |
 | `MT5_SKIP_DAY_GRID`                         | `operator.env`  | No       | Skip-day optimize grid (default: `0\|\|1\|\|1\|\|5\|\|Y`)                                    |
 | `MT5_SKIP_MONTH_GRID`                       | `operator.env`  | No       | Skip-month optimize grid (default: `0\|\|1\|\|1\|\|12\|\|Y`)                                 |
-| `POSITIONRELAY_API_BASE_URL`                | `operator.env`  | No       | API host (default: `https://ea-sync-production.up.railway.app`, same as MT5 EAs)             |
+| `POSITIONRELAY_API_BASE_URL`                | `operator.env`  | No       | API host (default: `https://positionrelay.com`, same as MT5 EAs)                             |
 | `POSITIONRELAY_SKIP_ACCESS_CHECK`           | `operator.env`  | No       | `1` to skip subscription check (local dev only)                                              |
 | `BACKTEST_SAMPLE_SIGNING_SECRET`            | `operator.env`  | Operator | 32+ byte secret shared with the server; trusted operator PC only                             |
 | `BACKTEST_SAMPLE_SERVER_UTC_OFFSET_MINUTES` | `operator.env`  | Operator | Broker server offset from UTC at the sample cutoff; e.g. `120` for UTC+2                     |
@@ -499,7 +499,7 @@ Subscribers follow the in-app Setup tab (`/dashboard/setup` → **MT5 Optimizati
 
 ### Operators (native Windows heartbeat)
 
-1. Configure `.env` in this folder (`POSITIONRELAY_USER_ID`, `MT5_EXPERT`). Optional, in `operator.env`: `POSITIONRELAY_API_BASE_URL` (defaults to `https://ea-sync-production.up.railway.app`). Do not point this at `https://positionrelay.com` — Cloudflare Error 1010 blocks Python's default User-Agent.
+1. Configure `.env` in this folder (`POSITIONRELAY_USER_ID`, `MT5_EXPERT`). Optional, in `operator.env`: `POSITIONRELAY_API_BASE_URL` (defaults to `https://positionrelay.com`).
 2. Run `python mt5_heartbeat.py` (or `.\start_mt5_heartbeat.bat`). Optional Startup shortcut: `.\install_heartbeat_startup.bat` / `.\uninstall_heartbeat_startup.bat`.
 3. Open `/dashboard/optimizations`, choose date range, symbols, timeframes, mode, currency, balance, and max equity drawdown %, then **Start**. The worker launches `mt5_batch_optimize.py` and syncs via `mt5_db_report.py`.
 4. Favorites / portfolio: with the worker running, dashboard favorite actions move files and rebuild company portfolios. CLI-only: `python mt5_sync_favorites.py` then `python mt5_portfolio_favorites.py`.

@@ -12,7 +12,7 @@ services:
     image: ghcr.io/razvantomegea/position-relay-portfolio-optimizer:latest
     environment:
       POSITIONRELAY_USER_ID: ${POSITIONRELAY_USER_ID:?set Ultimate user id}
-      POSITIONRELAY_API_BASE_URL: ${POSITIONRELAY_API_BASE_URL:-https://ea-sync-production.up.railway.app}
+      POSITIONRELAY_API_BASE_URL: ${POSITIONRELAY_API_BASE_URL:-https://positionrelay.com}
       MT5_EXPERT: ${MT5_EXPERT:?set the expert file name, e.g. <YourExpert>.ex5}
       MT5_LOGIN: ${MT5_LOGIN:-}
       MT5_PASSWORD: ${MT5_PASSWORD:-}

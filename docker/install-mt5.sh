@@ -57,24 +57,12 @@ dismiss_dialogs() {
   done
 }
 
-echo "[install-mt5] Running MT5 installer (MetaQuotes recipe; dismiss dialogs)…"
-dismiss_dialogs &
-DISMISS_PID=$!
-set +e
-# Prefer /auto /path when available; fall back to interactive (xdotool).
-wine mt5setup.exe /auto '/path:C:\mt5'
-INSTALL_RC=$?
-if [[ "$INSTALL_RC" -ne 0 ]]; then
-  echo "[install-mt5] /auto failed (rc=${INSTALL_RC}); retrying interactive…"
-  wine mt5setup.exe
-  INSTALL_RC=$?
-fi
-set -e
-kill "$DISMISS_PID" 2>/dev/null || true
-wait "$DISMISS_PID" 2>/dev/null || true
-echo "[install-mt5] installer exit code=${INSTALL_RC}"
-
 find_terminal() {
+  # Prefer the /auto target path when both C:\mt5 and Program Files exist.
+  if [[ -f "${WINEPREFIX}/drive_c/mt5/terminal64.exe" ]]; then
+    echo "${WINEPREFIX}/drive_c/mt5/terminal64.exe"
+    return 0
+  fi
   local found
   found="$(find "${WINEPREFIX}/drive_c" -name terminal64.exe 2>/dev/null | head -n 1 || true)"
   if [[ -n "$found" ]]; then
@@ -83,6 +71,30 @@ find_terminal() {
   fi
   return 1
 }
+
+echo "[install-mt5] Running MT5 installer (MetaQuotes recipe; dismiss dialogs)…"
+dismiss_dialogs &
+DISMISS_PID=$!
+set +e
+# Prefer /auto /path when available; fall back to interactive (xdotool) only if
+# no terminal was written. /auto often exits non-zero after a usable C:\mt5 tree
+# exists; retrying interactive then installs a second copy under Program Files
+# (stock Free Robots .mq5) and fails docker/check-image.sh.
+wine mt5setup.exe /auto '/path:C:\mt5'
+INSTALL_RC=$?
+if [[ "$INSTALL_RC" -ne 0 ]]; then
+  if find_terminal >/dev/null; then
+    echo "[install-mt5] /auto exited ${INSTALL_RC} but terminal64.exe is present; skipping interactive retry"
+  else
+    echo "[install-mt5] /auto failed (rc=${INSTALL_RC}); retrying interactive…"
+    wine mt5setup.exe
+    INSTALL_RC=$?
+  fi
+fi
+set -e
+kill "$DISMISS_PID" 2>/dev/null || true
+wait "$DISMISS_PID" 2>/dev/null || true
+echo "[install-mt5] installer exit code=${INSTALL_RC}"
 
 INSTALL_UNIX=""
 DEADLINE=$((SECONDS + 240))
@@ -126,6 +138,17 @@ if [[ ! -f "$MT5_OPT/MQL5/Include/Trade/Trade.mqh" ]]; then
 else
   echo "[install-mt5] Standard library ready"
 fi
+
+# Runtime MT5 is /opt/mt5 only. Drop Wine-prefix installer copies so stock
+# .mq5/.ex5 under Program Files or C:\mt5 cannot fail check-image.sh.
+echo "[install-mt5] Removing Wine-prefix MT5 install copies…"
+while IFS= read -r leftover; do
+  [[ -n "$leftover" ]] || continue
+  leftover_dir="$(dirname "$leftover")"
+  echo "[install-mt5] rm -rf ${leftover_dir}"
+  rm -rf "$leftover_dir"
+done < <(find "${WINEPREFIX}/drive_c" -name terminal64.exe 2>/dev/null || true)
+rm -rf "${WINEPREFIX}/drive_c/users/"*/AppData/Roaming/MetaQuotes/Terminal
 
 mkdir -p "$MT5_OPT/config"
 cat > "$MT5_OPT/config/common.ini" <<'EOF'
