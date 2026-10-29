@@ -374,5 +374,7 @@ if [[ -z "${POSITIONRELAY_USER_ID:-}" ]]; then
 fi
 
 cd "$WORK_DIR"
+# Surface the host the heartbeat will call (env override or image default).
+log "PositionRelay API base: ${POSITIONRELAY_API_BASE_URL:-https://positionrelay.com}"
 log "Starting optimizer heartbeat (image ${OPTIMIZER_IMAGE_VERSION:-unknown})"
 exec python3 mt5_heartbeat.py
