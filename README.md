@@ -28,7 +28,7 @@ The setup panel and `scripts/setfiles-sync.mjs` use the same root: `C:\PositionR
 | `reports\`           | `/data/reports`  | read/write | Optimization reports, `Best/` and `Favorites/`                                               |
 | (named volume)       | `/data`          | read/write | `positionrelay-mt5`: MT5 program, tick history, tester cache                                 |
 
-From the monorepo root, `pnpm optimizer:prepare` stages that host folder for operators: copies this package's `optimizer.env` and `operator.env`, runs `pnpm setfiles:sync`, copies the EA source into `PortfolioSource\`, ensures `Experts\<EA>.ex5` (reuses a current MT5 Experts binary or compiles with MetaEditor), and copies `Broker\servers.dat` from the local MT5 data folder when the host copy is missing. EA stem comes from `MT5_EXPERT` / `PORTFOLIO_EA` (default `TrendReversal`). `pnpm setfiles:sync` alone still syncs only grids and keeps custom host files; `pnpm setfiles:sync:check` reports differences without writing. Repo grids are never baked into the image.
+From the monorepo root, `pnpm optimizer:prepare` stages that host folder for operators: copies this package's `optimizer.env` and `operator.env`, runs `pnpm setfiles:sync`, copies the EA source into `PortfolioSource\`, ensures `Experts\<EA>.ex5` (reuses a current MT5 Experts binary or compiles with MetaEditor), and copies `Broker\servers.dat` from the local MT5 data folder when the host copy is missing. EA stem comes from `MT5_EXPERT` / `PORTFOLIO_EA` (default `TrendReversal`). `pnpm setfiles:sync` alone still syncs only grids and keeps custom host files; `pnpm setfiles:sync:check` reports differences without writing. Repo grids are never baked into the image. `pnpm optimizer:recreate` removes and re-runs `positionrelay-optimizer` from the official GHCR image with that host folder (setup-panel mounts only). For unpublished worker fixes, `pnpm optimizer:recreate:local` overlays monorepo package `*.py` onto `/opt/optimizer/` for local Docker testing — then switch back with `pnpm optimizer:recreate`. Neither command pulls a new image.
 
 ## Release and publish flow
 
@@ -100,7 +100,7 @@ To run the local image against your host folder, stop your normal container firs
 
 Native scripts load `.env.local`, then `.env`, then `operator.env` from this folder; a variable already set in the process environment wins. All `*.env` files are gitignored and excluded from the image. Never put `BACKTEST_SAMPLE_SIGNING_SECRET` in a subscriber file or a subscriber-facing doc.
 
-At first boot, the broker login file is created in the container's memory-backed `/dev/shm` and removed after the attempt. The entrypoint also removes any `login.ini` left in the persistent volume by an older image. Docker still retains variables supplied with `--env-file` in the container configuration: after broker authorization succeeds, remove `MT5_PASSWORD` from the host file and recreate the container to remove it from that configuration.
+At first boot, the broker login file is created in the container's memory-backed `/dev/shm` and removed after the attempt. The entrypoint also removes any `login.ini` left in the persistent volume by an older image. Keep `MT5_LOGIN`, `MT5_PASSWORD`, and `MT5_SERVER` in `optimizer.env` for as long as you run Strategy Tester jobs: Wine/portable MT5 rejects `[Tester] Login=` alone with “tester not started because the account is not specified”. The entrypoint copies those three values into `/dev/shm/mt5_common_auth.ini`, then unsets `MT5_PASSWORD` from the worker process. Each Wine optimize/validate run keeps its full `[Common]` + `[Tester]` launch ini in `/dev/shm` until MT5 exits; the persisted job ini omits `Password=` from the start. Native Windows runs still scrub `Password=` from the job ini after the tester exits.
 
 ### Parameter grid layout
 
@@ -241,7 +241,7 @@ Restrict runs with `--strategies Classic` (nested) or `--strategies Default` (fl
 | ------------------------------------------- | --------------- | -------- | -------------------------------------------------------------------------------------------- |
 | `POSITIONRELAY_USER_ID`                     | `optimizer.env` | Yes      | PositionRelay User ID (Ultimate plan)                                                        |
 | `MT5_EXPERT`                                | `optimizer.env` | Yes\*\*  | Compiled EA in `MQL5\Experts` (e.g. `MyEA.ex5`)                                              |
-| `MT5_LOGIN` / `MT5_PASSWORD` / `MT5_SERVER` | `optimizer.env` | Docker   | Broker account for the container's first-boot login                                          |
+| `MT5_LOGIN` / `MT5_PASSWORD` / `MT5_SERVER` | `optimizer.env` | Docker   | Broker account for first-boot login and every Strategy Tester `[Common]` auth inject         |
 | `MT5_SET_DIR`                               | `operator.env`  | No\*     | Folder with `.set` grids (default: optimizer host `SetFiles`, then `../../EAs/SetFiles`)     |
 | `POSITIONRELAY_OPTIMIZER_DIR`               | `operator.env`  | No       | Optimizer host root (default `C:\PositionRelay\optimizer` / `$HOME/PositionRelay/optimizer`) |
 | `MT5_TERMINAL`                              | `operator.env`  | No       | Path to `terminal64.exe` (else first existing of FTMO / MetaTrader 5 install)                |

@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -293,6 +294,134 @@ _STARTUP_INI_KEYS = (
     "ExpertParameters",
     "ShutdownTerminal",
 )
+_COMMON_INI_KEYS = (
+    "Login",
+    "Password",
+    "Server",
+    "ProxyEnable",
+    "KeepPrivate",
+    "NewsEnable",
+)
+
+# Docker entrypoint writes this before unsetting MT5_PASSWORD from the worker env.
+DEFAULT_COMMON_AUTH_INI = Path("/dev/shm/mt5_common_auth.ini")
+TESTER_RAM_DIR = Path("/dev/shm")
+
+
+def resolve_tester_common_auth() -> dict[str, str] | None:
+    """Credentials for a ``[Common]`` block alongside ``[Tester]``.
+
+    Wine/portable MT5 ignores ``[Tester] Login=`` unless the same ``/config``
+    also authorizes the account via ``[Common] Login/Password/Server``. Prefer
+    the memory-backed ini from the Docker entrypoint; fall back to ``MT5_*``
+    env (native workers or ``docker exec``).
+    """
+    shm = Path(
+        os.environ.get("MT5_COMMON_AUTH_INI", str(DEFAULT_COMMON_AUTH_INI))
+    )
+    if shm.is_file():
+        parsed = _parse_common_auth_ini(shm)
+        if parsed is not None:
+            return parsed
+    login = os.environ.get("MT5_LOGIN", "").strip()
+    password = os.environ.get("MT5_PASSWORD", "").strip()
+    server = os.environ.get("MT5_SERVER", "").strip()
+    if not (login and password and server):
+        return None
+    return {
+        "Login": login,
+        "Password": password,
+        "Server": server,
+        "ProxyEnable": "0",
+        "KeepPrivate": "1",
+        "NewsEnable": "0",
+    }
+
+
+def _parse_common_auth_ini(path: Path) -> dict[str, str] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    values: dict[str, str] = {}
+    in_common = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_common = line[1:-1].strip().lower() == "common"
+            continue
+        if not in_common or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key in _COMMON_INI_KEYS:
+            values[key] = value.strip()
+    login = values.get("Login", "").strip()
+    password = values.get("Password", "").strip()
+    server = values.get("Server", "").strip()
+    if not (login and password and server):
+        return None
+    return {
+        "Login": login,
+        "Password": password,
+        "Server": server,
+        "ProxyEnable": values.get("ProxyEnable", "0") or "0",
+        "KeepPrivate": values.get("KeepPrivate", "1") or "1",
+        "NewsEnable": values.get("NewsEnable", "0") or "0",
+    }
+
+
+def scrub_ini_secrets(path: Path) -> None:
+    """Remove ``Password=`` lines from a persisted native tester ini after exit."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    scrubbed = "\n".join(
+        line for line in text.splitlines() if not line.startswith("Password=")
+    )
+    if scrubbed != text.rstrip("\n"):
+        path.write_text(scrubbed + "\n", encoding="utf-8")
+
+
+def prepare_tester_ini(
+    path: Path, cfg: dict[str, Any], *, common: dict[str, Any] | None = None
+) -> Path:
+    """Write a diagnostic ini and return the path MT5 should actually launch.
+
+    Under Wine, keep the authenticated copy in /dev/shm until MT5 exits. The
+    persisted job ini never contains Password=, even if the worker is killed.
+    Native Windows keeps its existing write-then-scrub behavior.
+    """
+    if common and not _is_windows():
+        if not TESTER_RAM_DIR.is_dir():
+            raise RuntimeError(f"Memory-backed tester config directory missing: {TESTER_RAM_DIR}")
+        public_common = {key: value for key, value in common.items() if key != "Password"}
+        write_ini(path, cfg, common=public_common)
+        fd, temp_name = tempfile.mkstemp(
+            prefix="mt5-tester-", suffix=".ini", dir=TESTER_RAM_DIR
+        )
+        os.close(fd)
+        launch_path = Path(temp_name)
+        try:
+            write_ini(launch_path, cfg, common=common)
+        except BaseException:
+            launch_path.unlink(missing_ok=True)
+            raise
+        return launch_path
+    write_ini(path, cfg, common=common)
+    return path
+
+
+def cleanup_tester_ini(path: Path, launch_path: Path) -> None:
+    """Remove the launch copy and scrub a native Windows diagnostic ini."""
+    try:
+        if launch_path != path:
+            launch_path.unlink(missing_ok=True)
+    finally:
+        scrub_ini_secrets(path)
 
 
 def write_ini(
@@ -300,15 +429,26 @@ def write_ini(
     cfg: dict[str, Any],
     *,
     startup: dict[str, Any] | None = None,
+    common: dict[str, Any] | None = None,
 ) -> None:
     """Write a terminal ``/config`` ini.
 
-    When ``startup`` is ``None``, output is a ``[Tester]`` section only (legacy
-    byte-identical). When ``startup`` is set and ``cfg`` is empty, only
-    ``[StartUp]`` is written (script prefetch launches). Both may be present.
+    When ``startup`` is ``None`` and ``common`` is ``None``, output is a
+    ``[Tester]`` section only (legacy byte-identical). When ``startup`` is set
+    and ``cfg`` is empty, only ``[StartUp]`` is written (script prefetch
+    launches). ``common`` adds a leading ``[Common]`` block (broker auth for
+    Strategy Tester under Wine).
     """
     lines: list[str] = []
+    if common:
+        lines.append("[Common]")
+        for key in _COMMON_INI_KEYS:
+            value = common.get(key)
+            if value not in (None, ""):
+                lines.append(f"{key}={value}")
     if startup is None or cfg:
+        if lines:
+            lines.append("")
         lines.append("[Tester]")
         for key in _TESTER_INI_KEYS:
             value = cfg.get(key)

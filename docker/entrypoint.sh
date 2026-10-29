@@ -276,6 +276,39 @@ EOF
   fi
 }
 
+# Strategy Tester under Wine needs [Common] Login/Password/Server in every
+# /config ini — [Tester] Login= alone exits with "account is not specified".
+# Keep credentials in memory-backed shm so the worker can inject them after
+# MT5_PASSWORD is unset from the process environment.
+write_tester_common_auth() {
+  local login="${MT5_LOGIN:-}"
+  local password="${MT5_PASSWORD:-}"
+  local server="${MT5_SERVER:-}"
+  local out="/dev/shm/mt5_common_auth.ini"
+  local old_umask
+  rm -f "$out"
+  if [[ -z "$login" || -z "$password" || -z "$server" ]]; then
+    log "MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not all set — Strategy Tester [Common] auth skipped"
+    return 0
+  fi
+  # Create under umask 077 so a typical 022 host umask cannot leave the file
+  # world-readable before chmod 600. Restore the previous umask afterwards.
+  old_umask="$(umask)"
+  umask 077
+  cat > "$out" <<EOF
+[Common]
+Login=${login}
+Password=${password}
+Server=${server}
+ProxyEnable=0
+KeepPrivate=1
+NewsEnable=0
+EOF
+  umask "$old_umask"
+  chmod 600 "$out"
+  log "Wrote Strategy Tester [Common] auth to ${out} (memory-backed)"
+}
+
 install_subscriber_experts() {
   local experts="${DATA_VOLUME}/mt5/MQL5/Experts"
   local src="${DATA_VOLUME}/Experts"
@@ -363,6 +396,7 @@ start_xvfb
 ensure_portable_tree
 sync_broker_servers
 broker_login
+write_tester_common_auth
 unset MT5_PASSWORD
 install_subscriber_experts
 install_and_compile_ea

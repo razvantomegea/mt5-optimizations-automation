@@ -68,14 +68,16 @@ from mt5_tester_runtime import (
     REPORT_SUFFIXES,
     build_tester_report_target,
     clear_report_artifacts,
+    cleanup_tester_ini,
     ensure_terminal_available,
     force_kill_terminal64,
     format_set_param_value,
     mt5_tester_memory_mb,
+    prepare_tester_ini,
     resolve_report_path,
+    resolve_tester_common_auth,
     start_terminal,
     wait_for_terminal_exit,
-    write_ini,
 )
 from mt5_tick_prefetch import ensure_ticks
 from mt5_opt_report import (
@@ -254,6 +256,7 @@ class ValidateJobConfig:
     deposit: str
     currency: str
     leverage: str
+    login: str
     portable: bool
     backtest_timeout_seconds: float
     reset_best_dir: bool
@@ -777,6 +780,18 @@ def empty_stub_report_message(
     return f"{base}. {hint}"
 
 
+def resolve_tester_login(explicit: str | None = None) -> str:
+    """Account for ``[Tester] Login=``.
+
+    Explicit ``--login`` / caller value wins (including empty, which omits the
+    key). When ``explicit`` is ``None``, use ``MT5_LOGIN`` so Docker heartbeat
+    runs inherit the broker account without passing ``--login``.
+    """
+    if explicit is not None:
+        return str(explicit).strip()
+    return os.environ.get("MT5_LOGIN", "").strip()
+
+
 def run_single_backtest(
     *,
     terminal: Path,
@@ -795,6 +810,7 @@ def run_single_backtest(
     leverage: str,
     portable: bool,
     timeout_seconds: float,
+    login: str | None = None,
     execution_mode: int = -1,
     max_tester_memory_mb: int | None = None,
     extra_tick_symbols: list[str] | None = None,
@@ -829,6 +845,7 @@ def run_single_backtest(
         "ExpertParameters": set_file_name,
         "Symbol": symbol,
         "Period": timeframe,
+        "Login": resolve_tester_login(login),
         "Model": str(model),
         "ExecutionMode": str(execution_mode),
         "Optimization": "0",
@@ -846,12 +863,6 @@ def run_single_backtest(
         "UseCloud": "0",
         "Visual": "0",
     }
-    write_ini(ini_path, cfg)
-    cmd = [str(terminal)]
-    if portable:
-        cmd.append("/portable")
-    cmd.append(f"/config:{ini_path}")
-
     attempts = 1 + _BACKTEST_TICK_DOWNLOAD_EXTRA_ATTEMPTS
     last_stub_error: RuntimeError | None = None
     for attempt in range(attempts):
@@ -862,42 +873,53 @@ def run_single_backtest(
             clear_report_artifacts(staging_mirror)
         started_at = time.time()
         # Optimization=0 keeps the HTML Calmar/deals report; window is maximized.
-        proc = start_terminal(cmd, cwd=install_dir)
-        timed_out = False
-        memory_exceeded = False
-        monitor_error: RuntimeError | None = None
+        launch_ini_path = ini_path
         try:
-            if max_tester_memory_mb is None:
-                proc.wait(timeout=timeout_seconds)
-            else:
-                deadline = time.monotonic() + timeout_seconds
-                while True:
-                    try:
-                        proc.wait(
-                            timeout=min(2.0, max(0.01, deadline - time.monotonic()))
-                        )
-                        break
-                    except subprocess.TimeoutExpired:
-                        try:
-                            if mt5_tester_memory_mb() > max_tester_memory_mb:
-                                memory_exceeded = True
-                                break
-                        except RuntimeError as error:
-                            monitor_error = error
-                            break
-                        if time.monotonic() >= deadline:
-                            raise
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        if timed_out or memory_exceeded or monitor_error is not None:
-            proc.kill()
+            launch_ini_path = prepare_tester_ini(
+                ini_path, cfg, common=resolve_tester_common_auth()
+            )
+            cmd = [str(terminal)]
+            if portable:
+                cmd.append("/portable")
+            cmd.append(f"/config:{launch_ini_path}")
+            proc = start_terminal(cmd, cwd=install_dir)
+            timed_out = False
+            memory_exceeded = False
+            monitor_error: RuntimeError | None = None
             try:
-                proc.wait(timeout=30)
+                if max_tester_memory_mb is None:
+                    proc.wait(timeout=timeout_seconds)
+                else:
+                    deadline = time.monotonic() + timeout_seconds
+                    while True:
+                        try:
+                            proc.wait(
+                                timeout=min(2.0, max(0.01, deadline - time.monotonic()))
+                            )
+                            break
+                        except subprocess.TimeoutExpired:
+                            try:
+                                if mt5_tester_memory_mb() > max_tester_memory_mb:
+                                    memory_exceeded = True
+                                    break
+                            except RuntimeError as error:
+                                monitor_error = error
+                                break
+                            if time.monotonic() >= deadline:
+                                raise
             except subprocess.TimeoutExpired:
-                pass
-            force_kill_terminal64()
-        # ShutdownTerminal=1 should exit; if our managed UI hangs, force-kill that leftover.
-        wait_for_terminal_exit(force_kill=True)
+                timed_out = True
+            if timed_out or memory_exceeded or monitor_error is not None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+                force_kill_terminal64()
+            # ShutdownTerminal=1 should exit; if our managed UI hangs, force-kill that leftover.
+            wait_for_terminal_exit(force_kill=True)
+        finally:
+            cleanup_tester_ini(ini_path, launch_ini_path)
         if monitor_error is not None:
             raise monitor_error
         if memory_exceeded:
@@ -1555,6 +1577,7 @@ def validate_job(cfg: ValidateJobConfig) -> list[dict[str, Any]]:
             "deposit": cfg.deposit,
             "currency": cfg.currency,
             "leverage": cfg.leverage,
+            "login": cfg.login,
             "portable": cfg.portable,
             "timeout_seconds": cfg.backtest_timeout_seconds,
         }
@@ -1938,6 +1961,7 @@ def _validate_job_config_from_args(
         deposit=args.deposit,
         currency=args.currency,
         leverage=args.leverage,
+        login=args.login,
         portable=args.portable,
         backtest_timeout_seconds=args.backtest_timeout_seconds,
         reset_best_dir=reset_best_dir,
@@ -2233,7 +2257,11 @@ def main() -> int:
     p.add_argument("--replace-report", default="1", choices=["0", "1"])
     p.add_argument("--shutdown-terminal", default="1", choices=["0", "1"])
     p.add_argument("--visual", default="0", choices=["0", "1"])
-    p.add_argument("--login", default="")
+    p.add_argument(
+        "--login",
+        default=resolve_tester_login(),
+        help="MT5 account for [Tester] Login= (default: MT5_LOGIN). Empty omits the key.",
+    )
     p.add_argument("--port", default="")
     p.add_argument("--config-dir", default="generated_configs")
     p.add_argument("--resume", action="store_true")
@@ -2497,7 +2525,7 @@ def _run_batch_jobs(
             "ExpertParameters": job.param_file,
             "Symbol": job.symbol,
             "Period": job.timeframe,
-            "Login": args.login,
+            "Login": resolve_tester_login(args.login),
             "Model": args.model,
             "ExecutionMode": args.execution_mode,
             "Optimization": args.optimization,
@@ -2519,13 +2547,6 @@ def _run_batch_jobs(
             "Port": args.port,
         }
         ini_path = Path(job.ini_path)
-        write_ini(ini_path, ini_cfg)
-
-        cmd = [str(terminal)]
-        if args.portable:
-            cmd.append("/portable")
-        cmd.append(f"/config:{ini_path}")
-
         elapsed_batch = time.time() - batch_started
         avg_job_sec = (elapsed_batch / completed_count) if completed_count else None
         remaining_jobs = len(jobs) - completed_count
@@ -2554,9 +2575,17 @@ def _run_batch_jobs(
             )
         ensure_terminal_available()
         started = time.time()
-        proc = start_terminal(cmd, cwd=install_dir)
-        timeout = None if args.timeout_minutes <= 0 else args.timeout_minutes * 60.0
+        launch_ini_path = ini_path
         try:
+            launch_ini_path = prepare_tester_ini(
+                ini_path, ini_cfg, common=resolve_tester_common_auth()
+            )
+            cmd = [str(terminal)]
+            if args.portable:
+                cmd.append("/portable")
+            cmd.append(f"/config:{launch_ini_path}")
+            proc = start_terminal(cmd, cwd=install_dir)
+            timeout = None if args.timeout_minutes <= 0 else args.timeout_minutes * 60.0
             proc.wait(timeout=timeout)
             job.exit_code = proc.returncode
         except subprocess.TimeoutExpired:
@@ -2573,7 +2602,10 @@ def _run_batch_jobs(
             job.duration_sec = round(time.time() - started, 2)
             # ShutdownTerminal=1 exits terminal64 but often leaves metatester64
             # holding localhost:3000–3015; reap so the next job / pnpm can bind.
-            wait_for_terminal_exit(force_kill=True)
+            try:
+                wait_for_terminal_exit(force_kill=True)
+            finally:
+                cleanup_tester_ini(ini_path, launch_ini_path)
 
         if job.status != "timeout":
             report_exists = any(

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import shutil
 import subprocess
 import sys
@@ -38,11 +39,13 @@ from mt5_set_files import read_set_file_text, resolve_mt5_data_dir
 from mt5_survivor_rank import row_is_survivor, validation_rank_key
 from mt5_tester_runtime import (
     build_tester_report_target,
+    cleanup_tester_ini,
     format_set_param_value,
+    prepare_tester_ini,
     resolve_report_path,
+    resolve_tester_common_auth,
     start_terminal,
     wait_for_terminal_exit,
-    write_ini,
 )
 from mt5_tick_prefetch import ensure_ticks
 from mt5_workspace import PACKAGE_ROOT
@@ -392,6 +395,7 @@ def run_skip_stress_optimization(
         "ExpertParameters": stress_set_name,
         "Symbol": symbol,
         "Period": timeframe,
+        "Login": os.environ.get("MT5_LOGIN", "").strip(),
         "Model": "4",
         "ExecutionMode": "-1",
         "Optimization": "1",
@@ -410,7 +414,6 @@ def run_skip_stress_optimization(
         "UseCloud": "0",
         "Visual": "0",
     }
-    write_ini(ini_path, cfg)
     ensure_ticks(
         terminal=terminal,
         install_dir=install_dir,
@@ -420,21 +423,27 @@ def run_skip_stress_optimization(
         from_date=from_date,
         to_date=to_date,
     )
-    cmd = [str(terminal)]
-    if portable:
-        cmd.append("/portable")
-    cmd.append(f"/config:{ini_path}")
-
-    proc = start_terminal(cmd, cwd=install_dir)
+    launch_ini_path = ini_path
     try:
-        proc.wait(timeout=timeout_seconds if timeout_seconds > 0 else None)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        wait_for_terminal_exit(timeout_seconds=15.0, force_kill=True)
-        raise RuntimeError(
-            f"Skip robustness opt timed out after {timeout_seconds:.0f}s"
-        ) from None
+        launch_ini_path = prepare_tester_ini(
+            ini_path, cfg, common=resolve_tester_common_auth()
+        )
+        cmd = [str(terminal)]
+        if portable:
+            cmd.append("/portable")
+        cmd.append(f"/config:{launch_ini_path}")
+        proc = start_terminal(cmd, cwd=install_dir)
+        try:
+            proc.wait(timeout=timeout_seconds if timeout_seconds > 0 else None)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            wait_for_terminal_exit(timeout_seconds=15.0, force_kill=True)
+            raise RuntimeError(
+                f"Skip robustness opt timed out after {timeout_seconds:.0f}s"
+            ) from None
+    finally:
+        cleanup_tester_ini(ini_path, launch_ini_path)
 
     xml_candidate = Path(str(report_base) + ".xml")
     if xml_candidate.is_file():
