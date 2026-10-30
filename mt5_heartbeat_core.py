@@ -267,7 +267,7 @@ def _resolve_run_id(
     run_id = payload.get("runId")
     if isinstance(run_id, str) and run_id.strip():
         return run_id.strip()
-    return random_id()
+    raise ValueError("resume requires runId of a stopped or failed run")
 
 
 def read_favorite_payload(payload: dict[str, Any]) -> tuple[str, str]:

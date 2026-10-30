@@ -497,6 +497,18 @@ def test_resolve_run_id_reuses_payload_on_resume() -> None:
     )
 
 
+def test_resolve_run_id_requires_run_id_on_resume() -> None:
+    try:
+        _resolve_run_id(
+            action="resume",
+            payload={},
+            random_id=lambda: "00000000-0000-0000-0000-000000000001",
+        )
+        raise AssertionError("expected ValueError")
+    except ValueError as error:
+        assert "runId" in str(error)
+
+
 def test_poll_commands_allows_stop_while_portfolio_busy() -> None:
     from threading import Event
 
