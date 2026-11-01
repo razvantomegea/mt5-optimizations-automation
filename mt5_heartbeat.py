@@ -10,6 +10,12 @@ import subprocess
 import sys
 import time
 
+from mt5_broker_accounts import (
+    DEFAULT_ACCOUNT_ID,
+    BrokerAccountManager,
+    BrokerAccountsError,
+    safe_broker_state_payload,
+)
 from mt5_heartbeat_core import (
     OptimizeConfig,
     OptimizerHeartbeat,
@@ -42,8 +48,17 @@ def log(message: str) -> None:
 
 
 class HeartbeatHost:
-    def __init__(self, heartbeat: OptimizerHeartbeat) -> None:
+    def __init__(
+        self,
+        heartbeat: OptimizerHeartbeat,
+        broker_accounts: BrokerAccountManager | None = None,
+    ) -> None:
         self._heartbeat = heartbeat
+        # Injected managers are retained as-is; default construction omits a
+        # malformed optional accounts file and keeps heartbeats alive.
+        self._broker_accounts = broker_accounts or BrokerAccountManager(
+            omit_invalid_accounts_file=True,
+        )
         self._child_process: subprocess.Popen[str] | None = None
         self.shutting_down = False
 
@@ -259,9 +274,99 @@ class HeartbeatHost:
             raise RuntimeError(f"{SYNC_FAVORITES_SCRIPT.name} exited with code {code}")
         log("Favorites sync complete")
 
+    def run_switch_broker(self, account_id: str) -> dict:
+        terminal = resolve_terminal()
+        data_dir = terminal.parent if terminal.is_file() else terminal
+        # Prefer MT5_DATA_DIR when set (Docker portable tree).
+        data_dir_env = os.environ.get("MT5_DATA_DIR", "").strip()
+        if data_dir_env:
+            data_dir = type(terminal)(data_dir_env)
+        try:
+            state = self._broker_accounts.activate(
+                account_id,
+                terminal=terminal,
+                data_dir=data_dir,
+            )
+            self._heartbeat.set_broker_state(state)
+            log(f"Broker account active: {account_id}")
+            return state
+        except BrokerAccountsError as error:
+            try:
+                state = self._broker_accounts.restore_after_failed_switch(str(error))
+            except Exception:  # noqa: BLE001
+                state = self._broker_accounts.mark_error(
+                    "Broker switch failed and previous tester account could not be restored"
+                )
+            self._heartbeat.set_broker_state(state)
+            raise
+        except Exception:  # noqa: BLE001
+            message = "Broker activation failed; check the Docker worker logs"
+            try:
+                state = self._broker_accounts.restore_after_failed_switch(message)
+            except Exception:  # noqa: BLE001
+                state = self._broker_accounts.mark_error(message)
+            self._heartbeat.set_broker_state(state)
+            raise BrokerAccountsError(message) from None
+
+    def bootstrap_default_account(self) -> None:
+        """Recover orphaned switches, then activate optimizer.env default."""
+        try:
+            failed_count = self._heartbeat._worker_store.fail_orphaned_broker_switches()  # noqa: SLF001
+            if failed_count:
+                log(f"Failed {failed_count} orphaned processing broker switch(es)")
+        except Exception as error:  # noqa: BLE001
+            log(f"Orphaned broker-switch recovery failed: {error}")
+            raise
+
+        if not self._broker_accounts.accounts:
+            state = safe_broker_state_payload(self._broker_accounts.state)
+            if not state.get("error"):
+                self._broker_accounts.mark_error(
+                    "No broker accounts configured; set MT5 login credentials in optimizer.env"
+                )
+                state = safe_broker_state_payload(self._broker_accounts.state)
+            self._heartbeat.set_broker_state(state)
+            log(f"Default broker activation skipped: {state.get('error')}")
+            return
+
+        try:
+            state = self.run_switch_broker(DEFAULT_ACCOUNT_ID)
+            log(
+                f"Default broker catalog ready "
+                f"({len(state.get('symbols') or [])} symbols)"
+            )
+        except Exception as error:  # noqa: BLE001
+            log(f"Default broker activation failed: {error}")
+            state = safe_broker_state_payload(self._broker_accounts.state)
+            self._heartbeat.set_broker_state(state)
+
     def run_cycle(self) -> None:
         try:
-            self._heartbeat.touch_heartbeat()
+            busy = (
+                self._child_process is not None
+                or self._heartbeat._child_busy  # noqa: SLF001
+                or self._heartbeat._portfolio_busy  # noqa: SLF001
+            )
+            self._heartbeat._switch_busy = True  # noqa: SLF001
+            try:
+                self._heartbeat.touch_heartbeat()
+                terminal = resolve_terminal()
+                data_dir_env = os.environ.get("MT5_DATA_DIR", "").strip()
+                data_dir = (
+                    type(terminal)(data_dir_env)
+                    if data_dir_env
+                    else (terminal.parent if terminal.is_file() else terminal)
+                )
+                refreshed = self._broker_accounts.maybe_refresh_idle(
+                    busy=busy,
+                    terminal=terminal,
+                    data_dir=data_dir,
+                )
+                if refreshed is not None:
+                    self._heartbeat.set_broker_state(refreshed)
+            finally:
+                self._heartbeat._switch_busy = False  # noqa: SLF001
+                self._heartbeat.touch_heartbeat()
             self._heartbeat.poll_commands()
         except Exception as error:  # noqa: BLE001
             log(f"Heartbeat error: {error}")
@@ -304,6 +409,9 @@ def build_host() -> HeartbeatHost:
     def run_sync_favorites() -> None:
         host_holder["host"].run_sync_favorites()
 
+    def run_switch_broker(account_id: str) -> dict:
+        return host_holder["host"].run_switch_broker(account_id)
+
     heartbeat = create_optimizer_heartbeat(
         worker_store=api,
         run_optimize=run_optimize,
@@ -313,6 +421,7 @@ def build_host() -> HeartbeatHost:
         run_portfolio_build=run_portfolio_build,
         run_sync_favorites=run_sync_favorites,
         run_skip_robustness=run_skip_robustness,
+        run_switch_broker=run_switch_broker,
         log=log,
     )
     host = HeartbeatHost(heartbeat)
@@ -322,6 +431,7 @@ def build_host() -> HeartbeatHost:
 
 def main() -> int:
     host = build_host()
+    host.bootstrap_default_account()
 
     def handle_sigint(_signum: int, _frame: object) -> None:
         log("Shutting down")

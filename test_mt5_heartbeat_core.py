@@ -460,12 +460,12 @@ def test_poll_coalesces_adjacent_favorite_changes_into_one_build() -> None:
     worker_store.mark_command_done.assert_any_call(command_id="remove", status="done")
 
 
-def test_read_favorite_payload_normalizes_symbol_before_validate() -> None:
+def test_read_favorite_payload_preserves_exact_symbol_case() -> None:
     set_file, symbol = read_favorite_payload(
-        {"setFile": "foo.set", "symbol": "eurusd"},
+        {"setFile": "foo.set", "symbol": "EURUSD.a"},
     )
     assert set_file == "foo.set"
-    assert symbol == "EURUSD"
+    assert symbol == "EURUSD.a"
 
 
 def test_read_favorite_payload_rejects_path_like_set_file() -> None:

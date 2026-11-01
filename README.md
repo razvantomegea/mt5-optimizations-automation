@@ -17,16 +17,17 @@ Deleting a container never deletes the image, the named volume or the host folde
 
 The setup panel and `scripts/setfiles-sync.mjs` use the same root: `C:\PositionRelay\optimizer` on Windows and `$HOME/PositionRelay/optimizer` elsewhere (override for scripts with `POSITIONRELAY_OPTIMIZER_DIR`).
 
-| Host path            | Container path   | Mode       | Contents                                                                                     |
-| -------------------- | ---------------- | ---------- | -------------------------------------------------------------------------------------------- |
-| `optimizer.env`      | (`--env-file`)   | read once  | Subscriber variables; template [`optimizer.env.example`](optimizer.env.example)              |
-| `operator.env`       | (`--env-file`)   | read once  | Operator-only variables; template [`operator.env.example`](operator.env.example)             |
-| `Experts\`           | `/data/Experts`  | read-only  | Compiled `.ex5`; copied into `MQL5/Experts` on every start                                   |
-| `SetFiles\`          | `/data/SetFiles` | read-only  | Grids at `SetFiles\Classic\<timeframe>\<grid>.set`                                           |
-| `Broker\servers.dat` | `/data/Broker`   | read-only  | Broker server list from a working MT5 terminal; copied into the MT5 `config` folder on start |
-| `PortfolioSource\`   | `/opt/eas`       | read-only  | Operator EA `.mq5` + `include/*.mqh` for portfolio builds / compile-at-boot                  |
-| `reports\`           | `/data/reports`  | read/write | Optimization reports, `Best/` and `Favorites/`                                               |
-| (named volume)       | `/data`          | read/write | `positionrelay-mt5`: MT5 program, tick history, tester cache                                 |
+| Host path              | Container path   | Mode       | Contents                                                                                                                                                                                                                                                                   |
+| ---------------------- | ---------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `optimizer.env`        | (`--env-file`)   | read once  | Subscriber variables; template [`optimizer.env.example`](optimizer.env.example)                                                                                                                                                                                            |
+| `operator.env`         | (`--env-file`)   | read once  | Operator-only variables; template [`operator.env.example`](operator.env.example)                                                                                                                                                                                           |
+| `Experts\`             | `/data/Experts`  | read-only  | Compiled `.ex5`; copied into `MQL5/Experts` on every start                                                                                                                                                                                                                 |
+| `SetFiles\`            | `/data/SetFiles` | read-only  | Grids at `SetFiles\Classic\<timeframe>\<grid>.set`                                                                                                                                                                                                                         |
+| `Broker\servers.dat`   | `/data/Broker`   | read-only  | Broker server list from a working MT5 terminal; copied into the MT5 `config` folder on start                                                                                                                                                                               |
+| `Broker\accounts.json` | `/data/Broker`   | read-only  | Optional extra broker accounts (one per company); copy the shape from [`accounts.json.example`](accounts.json.example). Restart the container after editing this file. `optimizer.env` remains account id `default` after every restart. Credentials never leave the host. |
+| `PortfolioSource\`     | `/opt/eas`       | read-only  | Operator EA `.mq5` + `include/*.mqh` for portfolio builds / compile-at-boot                                                                                                                                                                                                |
+| `reports\`             | `/data/reports`  | read/write | Optimization reports, `Best/` and `Favorites/`                                                                                                                                                                                                                             |
+| (named volume)         | `/data`          | read/write | `positionrelay-mt5`: MT5 program, tick history, tester cache                                                                                                                                                                                                               |
 
 From the monorepo root, `pnpm optimizer:prepare` stages that host folder for operators: copies this package's `optimizer.env` and `operator.env`, runs `pnpm setfiles:sync`, copies the EA source into `PortfolioSource\`, ensures `Experts\<EA>.ex5` (reuses a current MT5 Experts binary or compiles with MetaEditor), and copies `Broker\servers.dat` from the local MT5 data folder when the host copy is missing. EA stem comes from `MT5_EXPERT` / `PORTFOLIO_EA` (default `TrendReversal`). `pnpm setfiles:sync` alone still syncs only grids and keeps custom host files; `pnpm setfiles:sync:check` reports differences without writing. Repo grids are never baked into the image. `pnpm optimizer:recreate` removes and re-runs `positionrelay-optimizer` from the official GHCR image with that host folder (setup-panel mounts only). For unpublished worker fixes, `pnpm optimizer:recreate:local` overlays monorepo package `*.py` onto `/opt/optimizer/` for local Docker testing — then switch back with `pnpm optimizer:recreate`. Neither command pulls a new image.
 
@@ -237,24 +238,25 @@ Restrict runs with `--strategies Classic` (nested) or `--strategies Default` (fl
 
 ## Environment variables
 
-| Variable                                    | File            | Required | Description                                                                                  |
-| ------------------------------------------- | --------------- | -------- | -------------------------------------------------------------------------------------------- |
-| `POSITIONRELAY_USER_ID`                     | `optimizer.env` | Yes      | PositionRelay User ID (Ultimate plan)                                                        |
-| `MT5_EXPERT`                                | `optimizer.env` | Yes\*\*  | Compiled EA in `MQL5\Experts` (e.g. `MyEA.ex5`)                                              |
-| `MT5_LOGIN` / `MT5_PASSWORD` / `MT5_SERVER` | `optimizer.env` | Docker   | Broker account for first-boot login and every Strategy Tester `[Common]` auth inject         |
-| `MT5_SET_DIR`                               | `operator.env`  | No\*     | Folder with `.set` grids (default: optimizer host `SetFiles`, then `../../EAs/SetFiles`)     |
-| `POSITIONRELAY_OPTIMIZER_DIR`               | `operator.env`  | No       | Optimizer host root (default `C:\PositionRelay\optimizer` / `$HOME/PositionRelay/optimizer`) |
-| `MT5_TERMINAL`                              | `operator.env`  | No       | Path to `terminal64.exe` (else first existing of FTMO / MetaTrader 5 install)                |
-| `MT5_RISK_INPUT`                            | `operator.env`  | No       | EA risk input name (default: `RISK`)                                                         |
-| `MT5_SKIP_DAY_INPUT`                        | `operator.env`  | No       | Skip-day input name (default: `SKIP_TRADE_DAY`)                                              |
-| `MT5_SKIP_MONTH_INPUT`                      | `operator.env`  | No       | Skip-month input name (default: `SKIP_MONTH`)                                                |
-| `MT5_SKIP_DAY_GRID`                         | `operator.env`  | No       | Skip-day optimize grid (default: `0\|\|1\|\|1\|\|5\|\|Y`)                                    |
-| `MT5_SKIP_MONTH_GRID`                       | `operator.env`  | No       | Skip-month optimize grid (default: `0\|\|1\|\|1\|\|12\|\|Y`)                                 |
-| `POSITIONRELAY_API_BASE_URL`                | `operator.env`  | No       | API host (default: `https://positionrelay.com`, same as MT5 EAs)                             |
-| `POSITIONRELAY_SKIP_ACCESS_CHECK`           | `operator.env`  | No       | `1` to skip subscription check (local dev only)                                              |
-| `BACKTEST_SAMPLE_SIGNING_SECRET`            | `operator.env`  | Operator | 32+ byte secret shared with the server; trusted operator PC only                             |
-| `BACKTEST_SAMPLE_SERVER_UTC_OFFSET_MINUTES` | `operator.env`  | Operator | Broker server offset from UTC at the sample cutoff; e.g. `120` for UTC+2                     |
-| `OPTIMIZER_IMAGE_VERSION`                   | (image)         | —        | Set at build time from the release version; do not override                                  |
+| Variable                                    | File            | Required    | Description                                                                                  |
+| ------------------------------------------- | --------------- | ----------- | -------------------------------------------------------------------------------------------- |
+| `POSITIONRELAY_USER_ID`                     | `optimizer.env` | Yes         | PositionRelay User ID (Ultimate plan)                                                        |
+| `MT5_EXPERT`                                | `optimizer.env` | Yes\*\*     | Compiled EA in `MQL5\Experts` (e.g. `MyEA.ex5`)                                              |
+| `MT5_LOGIN` / `MT5_PASSWORD` / `MT5_SERVER` | `optimizer.env` | Docker      | Broker account for first-boot login and every Strategy Tester `[Common]` auth inject         |
+| `MT5_COMPANY`                               | `optimizer.env` | Recommended | Exact company name shown by MT5 and on optimization reports for the default account          |
+| `MT5_SET_DIR`                               | `operator.env`  | No\*        | Folder with `.set` grids (default: optimizer host `SetFiles`, then `../../EAs/SetFiles`)     |
+| `POSITIONRELAY_OPTIMIZER_DIR`               | `operator.env`  | No          | Optimizer host root (default `C:\PositionRelay\optimizer` / `$HOME/PositionRelay/optimizer`) |
+| `MT5_TERMINAL`                              | `operator.env`  | No          | Path to `terminal64.exe` (else first existing of FTMO / MetaTrader 5 install)                |
+| `MT5_RISK_INPUT`                            | `operator.env`  | No          | EA risk input name (default: `RISK`)                                                         |
+| `MT5_SKIP_DAY_INPUT`                        | `operator.env`  | No          | Skip-day input name (default: `SKIP_TRADE_DAY`)                                              |
+| `MT5_SKIP_MONTH_INPUT`                      | `operator.env`  | No          | Skip-month input name (default: `SKIP_MONTH`)                                                |
+| `MT5_SKIP_DAY_GRID`                         | `operator.env`  | No          | Skip-day optimize grid (default: `0\|\|1\|\|1\|\|5\|\|Y`)                                    |
+| `MT5_SKIP_MONTH_GRID`                       | `operator.env`  | No          | Skip-month optimize grid (default: `0\|\|1\|\|1\|\|12\|\|Y`)                                 |
+| `POSITIONRELAY_API_BASE_URL`                | `operator.env`  | No          | API host (default: `https://positionrelay.com`, same as MT5 EAs)                             |
+| `POSITIONRELAY_SKIP_ACCESS_CHECK`           | `operator.env`  | No          | `1` to skip subscription check (local dev only)                                              |
+| `BACKTEST_SAMPLE_SIGNING_SECRET`            | `operator.env`  | Operator    | 32+ byte secret shared with the server; trusted operator PC only                             |
+| `BACKTEST_SAMPLE_SERVER_UTC_OFFSET_MINUTES` | `operator.env`  | Operator    | Broker server offset from UTC at the sample cutoff; e.g. `120` for UTC+2                     |
+| `OPTIMIZER_IMAGE_VERSION`                   | (image)         | —           | Set at build time from the release version; do not override                                  |
 
 \*Required when neither the optimizer host folder nor the monorepo source has `.set` files and you do not pass `--validate-set-dir`.
 

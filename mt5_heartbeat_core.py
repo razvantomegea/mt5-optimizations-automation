@@ -12,7 +12,8 @@ from typing import Any, Protocol
 from mt5_position_relay_api import PositionRelayOptimizerApi
 
 DATE_PATTERN = re.compile(r"^\d{4}\.\d{2}\.\d{2}$")
-TOKEN_PATTERN = re.compile(r"^[A-Z0-9._]+$")
+# Exact MT5 names (mixed case + common broker suffixes); reject path separators.
+TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9._+-]+$")
 ALLOWED_STRATEGIES = frozenset({"Classic"})
 _ALLOWED_STRATEGIES_BY_LOWER = {s.lower(): s for s in ALLOWED_STRATEGIES}
 ALLOWED_OPTIMIZATION_MODES = frozenset({"1", "2"})
@@ -71,10 +72,13 @@ RunSkipRobustnessFn = Callable[[SkipRobustnessCommand], None]
 
 
 class WorkerStore(Protocol):
-    def touch_heartbeat(self, *, busy: bool = False) -> None: ...
+    def touch_heartbeat(
+        self, *, busy: bool = False, broker_state: dict | None = None
+    ) -> None: ...
     def mark_command_done(
         self, *, command_id: str, status: str, error: str | None = None
     ) -> None: ...
+    def fail_orphaned_broker_switches(self) -> int: ...
     def start_run(
         self,
         *,
@@ -277,7 +281,7 @@ def read_favorite_payload(payload: dict[str, Any]) -> tuple[str, str]:
         raise ValueError("favorite/unfavorite requires a valid setFile")
     if not isinstance(symbol, str):
         raise ValueError("favorite/unfavorite requires a valid symbol")
-    normalized_symbol = symbol.strip().upper()
+    normalized_symbol = symbol.strip()
     if not TOKEN_PATTERN.match(normalized_symbol):
         raise ValueError("favorite/unfavorite requires a valid symbol")
     return set_file.strip(), normalized_symbol
@@ -362,14 +366,22 @@ class OptimizerHeartbeat:
         self._random_id = random_id or (lambda: str(uuid.uuid4()))
         self._child_busy = False
         self._portfolio_busy = False
+        self._switch_busy = False
         self._active_run: Any = None
-
+        self._broker_state: dict[str, Any] | None = None
 
     def set_child_busy(self, busy: bool) -> None:
         self._child_busy = busy
 
+    def set_broker_state(self, broker_state: dict[str, Any] | None) -> None:
+        self._broker_state = broker_state
+
     def touch_heartbeat(self) -> None:
-        self._worker_store.touch_heartbeat(busy=self._child_busy or self._portfolio_busy)
+        busy = self._child_busy or self._portfolio_busy or self._switch_busy
+        self._worker_store.touch_heartbeat(
+            busy=busy,
+            broker_state=self._broker_state,
+        )
 
     def await_active_run(self, timeout: float | None = None) -> None:
         active_run = self._active_run
@@ -428,6 +440,9 @@ class OptimizerHeartbeat:
             if action == "skip_robustness":
                 self._process_skip_robustness_command(command_id, payload)
                 return
+            if action == "switch_broker":
+                self._process_switch_broker_command(command_id, payload)
+                return
             raise ValueError(f"Unknown action: {action}")
         except Exception as error:  # noqa: BLE001 — mirror JS failCommand
             message = str(error)
@@ -440,6 +455,9 @@ class OptimizerHeartbeat:
             if action in {"start", "resume"}:
                 self._worker_store.fail_running_runs(error=message)
                 self._worker_store.set_worker_idle()
+            if action == "switch_broker":
+                self._switch_busy = False
+                self.touch_heartbeat()
 
     def _process_favorite_command(
         self,
@@ -611,6 +629,35 @@ class OptimizerHeartbeat:
         self._worker_store.clear_optimization_data()
         self._worker_store.mark_command_done(command_id=command_id, status="done")
 
+    def _process_switch_broker_command(
+        self,
+        command_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self._child_busy or self._portfolio_busy:
+            raise ValueError("Cannot switch broker while the worker is busy")
+        account_id = str(payload.get("accountId") or "").strip()
+        if not account_id:
+            raise ValueError("switch_broker requires accountId")
+        switch_fn = getattr(self, "_run_switch_broker", None)
+        if not callable(switch_fn):
+            raise ValueError("Broker switching is not configured on this worker")
+        self._switch_busy = True
+        self.touch_heartbeat()
+        try:
+            broker_state = switch_fn(account_id)
+            self._broker_state = broker_state
+            self._worker_store.mark_command_done(
+                command_id=command_id,
+                status="done",
+            )
+        finally:
+            self._switch_busy = False
+            self.touch_heartbeat()
+
+
+RunSwitchBrokerFn = Callable[[str], dict[str, Any]]
+
 
 def create_optimizer_heartbeat(
     *,
@@ -622,10 +669,11 @@ def create_optimizer_heartbeat(
     run_portfolio_build: RunPortfolioBuildFn | None = None,
     run_sync_favorites: RunSyncFavoritesFn | None = None,
     run_skip_robustness: RunSkipRobustnessFn | None = None,
+    run_switch_broker: RunSwitchBrokerFn | None = None,
     log: LogFn | None = None,
     random_id: Callable[[], str] | None = None,
 ) -> OptimizerHeartbeat:
-    return OptimizerHeartbeat(
+    heartbeat = OptimizerHeartbeat(
         worker_store=worker_store,
         run_optimize=run_optimize,
         run_stop=run_stop,
@@ -637,3 +685,6 @@ def create_optimizer_heartbeat(
         log=log,
         random_id=random_id,
     )
+    if run_switch_broker is not None:
+        heartbeat._run_switch_broker = run_switch_broker  # noqa: SLF001
+    return heartbeat

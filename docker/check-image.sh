@@ -64,7 +64,8 @@ hit="$(first / /data -xdev \( -iname '*.mq5' -o -iname '*.mqh' -o -iname '*.ex5'
   -not -path '/opt/mt5/MQL5/*' \
   -not -path '/opt/mt5/Profiles/SymbolSets/forex.*.set' \
   -not -path '/opt/wine-prefix/drive_c/*/Profiles/SymbolSets/forex.*.set' \
-  -not -path /opt/optimizer/mql5/TickPrefetch.mq5 -not -path '/proc/*')"
+  -not -path /opt/optimizer/mql5/TickPrefetch.mq5 \
+  -not -path /opt/optimizer/mql5/SymbolCatalog.mq5 -not -path '/proc/*')"
 [[ -z "$hit" ]] || fail "MQL file outside the stock MT5 tree: $hit"
 
 read -r -a names <<<"$FORBIDDEN_NAMES"

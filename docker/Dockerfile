@@ -103,7 +103,8 @@ RUN rm -rf /opt/optimizer/reports /opt/optimizer/SetFiles /opt/optimizer/.git \
            /opt/optimizer/mt5_batch_runs.csv /opt/optimizer/pytest-review-temp-* \
            /opt/optimizer/test_*.py /opt/optimizer/conftest.py /opt/optimizer/*.md \
  && find /opt/optimizer \( -name '*.mq5' -o -name '*.mqh' -o -name '*.ex5' -o -name '*.set' \) \
-         ! -path /opt/optimizer/mql5/TickPrefetch.mq5 -delete \
+         ! -path /opt/optimizer/mql5/TickPrefetch.mq5 \
+         ! -path /opt/optimizer/mql5/SymbolCatalog.mq5 -delete \
  && mkdir -p /data/reports /opt/optimizer/SetFiles \
  && ln -s /data/reports /opt/optimizer/reports
 

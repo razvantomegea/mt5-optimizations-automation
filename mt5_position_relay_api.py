@@ -160,11 +160,16 @@ class PositionRelayOptimizerApi:
             body={"op": "markRunning", "runId": run_id},
         )
 
-    def touch_heartbeat(self, *, busy: bool = False) -> None:
+    def touch_heartbeat(
+        self, *, busy: bool = False, broker_state: dict | None = None
+    ) -> None:
+        body: dict[str, Any] = {"op": "heartbeat", "busy": busy}
+        if broker_state is not None:
+            body["brokerState"] = broker_state
         self._request(
             "POST",
             "/api/optimizer/worker",
-            body={"op": "heartbeat", "busy": busy},
+            body=body,
         )
 
     def mark_command_done(
@@ -182,6 +187,18 @@ class PositionRelayOptimizerApi:
         if error is not None:
             body["error"] = error
         self._request("POST", "/api/optimizer/worker", body=body)
+
+    def fail_orphaned_broker_switches(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failOrphanedBrokerSwitches"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
 
     def start_run(
         self,
