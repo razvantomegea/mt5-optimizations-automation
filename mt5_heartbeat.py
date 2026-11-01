@@ -242,11 +242,11 @@ class HeartbeatHost:
             f"max_DD={gate.max_combo_dd_pct} ceiling={gate.ceiling_dd_pct}"
         )
 
-    def run_portfolio_build(self) -> None:
+    def run_portfolio_build(self, *, company: str | None = None) -> None:
         load_repo_env()
         assert_optimizer_access()
         api = PositionRelayOptimizerApi.from_env()
-        results = refresh_company_favorites_portfolios(api)
+        results = refresh_company_favorites_portfolios(api, company=company)
         if not results:
             log("Portfolio cleared (no favorites remain)")
             return
@@ -407,6 +407,9 @@ def build_host() -> HeartbeatHost:
     def run_portfolio_build() -> None:
         host_holder["host"].run_portfolio_build()
 
+    def run_company_portfolio_build(company: str) -> None:
+        host_holder["host"].run_portfolio_build(company=company)
+
     def run_sync_favorites() -> None:
         host_holder["host"].run_sync_favorites()
 
@@ -420,6 +423,7 @@ def build_host() -> HeartbeatHost:
         run_clean=run_clean,
         run_favorite=run_favorite,
         run_portfolio_build=run_portfolio_build,
+        run_company_portfolio_build=run_company_portfolio_build,
         run_sync_favorites=run_sync_favorites,
         run_skip_robustness=run_skip_robustness,
         run_switch_broker=run_switch_broker,

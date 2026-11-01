@@ -422,6 +422,70 @@ def test_process_rebuild_portfolio_marks_failed_when_sync_fails() -> None:
     )
 
 
+def test_switch_broker_syncs_and_builds_only_active_company() -> None:
+    worker_store = MagicMock()
+    order: list[str] = []
+    broker_state = {
+        "activeAccountId": "tradeslide",
+        "accounts": [
+            {"id": "pepperstone", "company": "Pepperstone EU Limited"},
+            {"id": "tradeslide", "company": "Tradeslide Trading Tech Limited"},
+        ],
+    }
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_switch_broker=lambda account_id: (
+            order.append(f"switch:{account_id}") or broker_state
+        ),
+        run_sync_favorites=lambda: order.append("sync"),
+        run_company_portfolio_build=lambda company: order.append(f"build:{company}"),
+    )
+
+    heartbeat.process_command(
+        {"id": "cmd-switch", "action": "switch_broker", "payload": {"accountId": "tradeslide"}}
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    assert order == [
+        "switch:tradeslide",
+        "sync",
+        "build:Tradeslide Trading Tech Limited",
+    ]
+    worker_store.mark_command_done.assert_called_once_with(
+        command_id="cmd-switch", status="done"
+    )
+
+
+def test_switch_broker_reports_portfolio_refresh_failure() -> None:
+    worker_store = MagicMock()
+    build = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_switch_broker=lambda _account_id: {
+            "activeAccountId": "pepperstone",
+            "accounts": [{"id": "pepperstone", "company": "Pepperstone EU Limited"}],
+        },
+        run_sync_favorites=MagicMock(side_effect=RuntimeError("reports unavailable")),
+        run_company_portfolio_build=build,
+    )
+
+    heartbeat.process_command(
+        {"id": "cmd-switch", "action": "switch_broker", "payload": {"accountId": "pepperstone"}}
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    build.assert_not_called()
+    worker_store.mark_command_done.assert_called_once_with(
+        command_id="cmd-switch", status="failed", error="reports unavailable"
+    )
+
+
 def test_poll_coalesces_adjacent_favorite_changes_into_one_build() -> None:
     from threading import Event
 

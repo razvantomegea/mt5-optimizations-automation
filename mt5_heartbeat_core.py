@@ -67,6 +67,7 @@ RunStopFn = Callable[[], None]
 RunCleanFn = Callable[[], None]
 RunFavoriteFn = Callable[[str, str, bool], None]
 RunPortfolioBuildFn = Callable[[], None]
+RunCompanyPortfolioBuildFn = Callable[[str], None]
 RunSyncFavoritesFn = Callable[[], None]
 RunSkipRobustnessFn = Callable[[SkipRobustnessCommand], None]
 
@@ -349,6 +350,7 @@ class OptimizerHeartbeat:
         run_clean: RunCleanFn,
         run_favorite: RunFavoriteFn,
         run_portfolio_build: RunPortfolioBuildFn | None = None,
+        run_company_portfolio_build: RunCompanyPortfolioBuildFn | None = None,
         run_sync_favorites: RunSyncFavoritesFn | None = None,
         run_skip_robustness: RunSkipRobustnessFn | None = None,
         log: LogFn | None = None,
@@ -360,6 +362,7 @@ class OptimizerHeartbeat:
         self._run_clean = run_clean
         self._run_favorite = run_favorite
         self._run_portfolio_build = run_portfolio_build or (lambda: None)
+        self._run_company_portfolio_build = run_company_portfolio_build
         self._run_sync_favorites = run_sync_favorites or (lambda: None)
         self._run_skip_robustness = run_skip_robustness or (lambda _payload: None)
         self._log = log or (lambda _message: None)
@@ -497,6 +500,7 @@ class OptimizerHeartbeat:
         command_ids: list[str],
         *,
         sync_favorites: bool = False,
+        company: str | None = None,
     ) -> None:
 
         import threading
@@ -505,7 +509,11 @@ class OptimizerHeartbeat:
             try:
                 if sync_favorites:
                     self._run_sync_favorites()
-                self._run_portfolio_build()
+                if company is None:
+                    self._run_portfolio_build()
+                else:
+                    assert self._run_company_portfolio_build is not None
+                    self._run_company_portfolio_build(company)
                 for command_id in command_ids:
                     self._worker_store.mark_command_done(command_id=command_id, status="done")
             except Exception as error:  # noqa: BLE001
@@ -642,14 +650,25 @@ class OptimizerHeartbeat:
         switch_fn = getattr(self, "_run_switch_broker", None)
         if not callable(switch_fn):
             raise ValueError("Broker switching is not configured on this worker")
+        if self._run_company_portfolio_build is None:
+            raise ValueError("Broker portfolio refresh is not configured on this worker")
         self._switch_busy = True
         self.touch_heartbeat()
         try:
             broker_state = switch_fn(account_id)
             self._broker_state = broker_state
-            self._worker_store.mark_command_done(
-                command_id=command_id,
-                status="done",
+            company = next(
+                (
+                    account.get("company")
+                    for account in broker_state.get("accounts", [])
+                    if account.get("id") == account_id
+                ),
+                None,
+            )
+            if not isinstance(company, str) or not company.strip():
+                raise ValueError("Activated broker has no company for portfolio refresh")
+            self._launch_portfolio_build(
+                [command_id], sync_favorites=True, company=company
             )
         finally:
             self._switch_busy = False
@@ -667,6 +686,7 @@ def create_optimizer_heartbeat(
     run_clean: RunCleanFn,
     run_favorite: RunFavoriteFn | None = None,
     run_portfolio_build: RunPortfolioBuildFn | None = None,
+    run_company_portfolio_build: RunCompanyPortfolioBuildFn | None = None,
     run_sync_favorites: RunSyncFavoritesFn | None = None,
     run_skip_robustness: RunSkipRobustnessFn | None = None,
     run_switch_broker: RunSwitchBrokerFn | None = None,
@@ -680,6 +700,7 @@ def create_optimizer_heartbeat(
         run_clean=run_clean,
         run_favorite=run_favorite or (lambda _set_file, _symbol, _unfavorite: None),
         run_portfolio_build=run_portfolio_build or (lambda: None),
+        run_company_portfolio_build=run_company_portfolio_build,
         run_sync_favorites=run_sync_favorites,
         run_skip_robustness=run_skip_robustness,
         log=log,

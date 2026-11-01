@@ -390,7 +390,7 @@ Requires `POSITIONRELAY_USER_ID`, local real-tick reports and `.set` files, and 
 
 On a trusted operator PC, configure both Backtest Sample variables above to compile and attest a Strategy Tester-only `.ex5` after verification. The offset converts end-of-build-date UTC to the broker's simulated tester time. If either variable is absent or sample compilation/upload fails, the verified portfolio remains available without a sample. Never copy the signing secret to subscriber or provider machines.
 
-After switching the MT5 account to another broker, the next portfolio refresh matches the terminal's `Server` to the existing favorite tester reports before starting a combined test. The heartbeat can stay open; a test already in progress still has to finish or be stopped before the next refresh.
+After a dashboard broker switch, the worker syncs favorite files and refreshes the newly active broker's portfolio automatically. Other brokers' snapshots are left untouched. The switch command reports a refresh failure if required local tester reports or sets are missing. The heartbeat can stay open; a test already in progress still has to finish or be stopped before switching.
 
 ### Run unit tests
 
