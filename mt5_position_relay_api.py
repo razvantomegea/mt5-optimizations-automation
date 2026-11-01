@@ -161,9 +161,15 @@ class PositionRelayOptimizerApi:
         )
 
     def touch_heartbeat(
-        self, *, busy: bool = False, broker_state: dict | None = None
+        self,
+        *,
+        busy: bool = False,
+        activity: str | None = None,
+        broker_state: dict | None = None,
     ) -> None:
         body: dict[str, Any] = {"op": "heartbeat", "busy": busy}
+        if activity is not None:
+            body["activity"] = activity
         if broker_state is not None:
             body["brokerState"] = broker_state
         self._request(

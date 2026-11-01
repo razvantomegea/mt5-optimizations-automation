@@ -799,3 +799,173 @@ def test_process_skip_robustness_marks_failed_on_error() -> None:
         status="failed",
         error="stress boom",
     )
+
+
+def _activity_calls(worker_store: MagicMock) -> list[str | None]:
+    return [
+        call.kwargs.get("activity")
+        for call in worker_store.touch_heartbeat.call_args_list
+        if "activity" in call.kwargs
+    ]
+
+
+def test_rebuild_publishes_sync_then_build_then_idle() -> None:
+    worker_store = MagicMock()
+    stages: list[str | None] = []
+
+    def run_sync() -> None:
+        stages.append(heartbeat._portfolio_activity)
+
+    def run_build() -> None:
+        stages.append(heartbeat._portfolio_activity)
+
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_portfolio_build=run_build,
+        run_sync_favorites=run_sync,
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-rebuild",
+            "action": "rebuild_portfolio",
+            "payload": {"source": "dashboard"},
+        }
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    assert stages == ["syncing_favorites", "building_portfolio"]
+    assert heartbeat._portfolio_activity is None
+    assert heartbeat._portfolio_busy is False
+    assert _activity_calls(worker_store)[-1] is None
+    idle_call = worker_store.touch_heartbeat.call_args_list[-1]
+    assert idle_call.kwargs["busy"] is False
+
+
+def test_rebuild_clears_activity_when_sync_fails() -> None:
+    worker_store = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_portfolio_build=MagicMock(),
+        run_sync_favorites=MagicMock(side_effect=RuntimeError("sync failed")),
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-rebuild",
+            "action": "rebuild_portfolio",
+            "payload": {"source": "dashboard"},
+        }
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    assert heartbeat._portfolio_activity is None
+    assert heartbeat._portfolio_busy is False
+    assert _activity_calls(worker_store)[-1] is None
+
+
+def test_stop_activity_outranks_portfolio_while_stopping() -> None:
+    from threading import Event
+
+    worker_store = MagicMock()
+    building = Event()
+    release = Event()
+    seen_while_stopping: list[str | None] = []
+
+    def run_portfolio_build() -> None:
+        building.set()
+        assert release.wait(2)
+
+    def run_stop() -> None:
+        seen_while_stopping.append(heartbeat._command_activity)
+        # Priority: command activity wins over portfolio stage.
+        heartbeat.touch_heartbeat()
+        seen_while_stopping.append(
+            worker_store.touch_heartbeat.call_args.kwargs.get("activity")
+        )
+
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=run_stop,
+        run_clean=MagicMock(),
+        run_favorite=MagicMock(),
+        run_portfolio_build=run_portfolio_build,
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-fav",
+            "action": "favorite",
+            "payload": {"setFile": "foo.set", "symbol": "EURUSD"},
+        }
+    )
+    assert building.wait(2)
+    assert heartbeat._portfolio_activity == "building_portfolio"
+
+    heartbeat.process_command({"id": "cmd-stop", "action": "stop"})
+    assert seen_while_stopping == ["stopping", "stopping"]
+    assert heartbeat._command_activity is None
+
+    release.set()
+    heartbeat.await_active_run(timeout=2)
+
+
+def test_start_publishes_optimizing_then_clears() -> None:
+    from threading import Event
+
+    worker_store = MagicMock()
+    started = Event()
+    release = Event()
+
+    def run_optimize(_config: object, _run_id: str) -> None:
+        started.set()
+        assert release.wait(2)
+
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=run_optimize,
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        random_id=lambda: "00000000-0000-0000-0000-000000000001",
+    )
+    heartbeat.process_command(
+        {"id": "cmd-1", "action": "start", "payload": _start_payload()}
+    )
+    assert started.wait(2)
+    assert heartbeat._child_activity == "optimizing"
+    assert any(
+        call.kwargs.get("activity") == "optimizing"
+        for call in worker_store.touch_heartbeat.call_args_list
+    )
+    release.set()
+    heartbeat.await_active_run(timeout=2)
+    assert heartbeat._child_activity is None
+    assert heartbeat._child_busy is False
+
+
+def test_favorite_move_failure_clears_command_activity() -> None:
+    worker_store = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_favorite=MagicMock(side_effect=RuntimeError("Set file not found")),
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-favorite",
+            "action": "favorite",
+            "payload": {"setFile": "missing.set", "symbol": "EURUSD"},
+        }
+    )
+    assert heartbeat._command_activity is None
+    assert any(
+        call.kwargs.get("activity") == "moving_favorites"
+        for call in worker_store.touch_heartbeat.call_args_list
+    )
+    assert _activity_calls(worker_store)[-1] is None

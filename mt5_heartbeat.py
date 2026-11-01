@@ -330,6 +330,7 @@ class HeartbeatHost:
             log(f"Default broker activation skipped: {state.get('error')}")
             return
 
+        self._heartbeat.set_command_activity("switching_broker")
         try:
             state = self.run_switch_broker(DEFAULT_ACCOUNT_ID)
             log(
@@ -340,6 +341,8 @@ class HeartbeatHost:
             log(f"Default broker activation failed: {error}")
             state = safe_broker_state_payload(self._broker_accounts.state)
             self._heartbeat.set_broker_state(state)
+        finally:
+            self._heartbeat.set_command_activity(None)
 
     def run_cycle(self) -> None:
         try:

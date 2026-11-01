@@ -72,9 +72,28 @@ RunSyncFavoritesFn = Callable[[], None]
 RunSkipRobustnessFn = Callable[[SkipRobustnessCommand], None]
 
 
+# Bounded activity codes published on heartbeat — never paths, args, or logs.
+WORKER_ACTIVITY_CODES = frozenset(
+    {
+        "optimizing",
+        "moving_favorites",
+        "syncing_favorites",
+        "building_portfolio",
+        "switching_broker",
+        "skip_robustness",
+        "stopping",
+        "cleaning",
+    }
+)
+
+
 class WorkerStore(Protocol):
     def touch_heartbeat(
-        self, *, busy: bool = False, broker_state: dict | None = None
+        self,
+        *,
+        busy: bool = False,
+        activity: str | None = None,
+        broker_state: dict | None = None,
     ) -> None: ...
     def mark_command_done(
         self, *, command_id: str, status: str, error: str | None = None
@@ -370,19 +389,49 @@ class OptimizerHeartbeat:
         self._child_busy = False
         self._portfolio_busy = False
         self._switch_busy = False
+        # Independent activity owners; touch_heartbeat prefers command > portfolio > child.
+        self._command_activity: str | None = None
+        self._portfolio_activity: str | None = None
+        self._child_activity: str | None = None
         self._active_run: Any = None
         self._broker_state: dict[str, Any] | None = None
 
     def set_child_busy(self, busy: bool) -> None:
         self._child_busy = busy
+        if not busy:
+            self._child_activity = None
 
     def set_broker_state(self, broker_state: dict[str, Any] | None) -> None:
         self._broker_state = broker_state
 
+    def set_command_activity(self, activity: str | None) -> None:
+        """Foreground switch/Stop/Clean/favorite-move stage; clears only this owner."""
+        self._command_activity = activity
+        self.touch_heartbeat()
+
+    def _set_portfolio_activity(self, activity: str | None) -> None:
+        self._portfolio_activity = activity
+        self.touch_heartbeat()
+
+    def _set_child_activity(self, activity: str | None) -> None:
+        self._child_activity = activity
+        self.touch_heartbeat()
+
     def touch_heartbeat(self) -> None:
-        busy = self._child_busy or self._portfolio_busy or self._switch_busy
+        busy = (
+            self._child_busy
+            or self._portfolio_busy
+            or self._switch_busy
+            or self._command_activity is not None
+        )
+        activity = (
+            self._command_activity
+            or self._portfolio_activity
+            or self._child_activity
+        )
         self._worker_store.touch_heartbeat(
             busy=busy,
+            activity=activity if busy else None,
             broker_state=self._broker_state,
         )
 
@@ -469,8 +518,12 @@ class OptimizerHeartbeat:
         payload: dict[str, Any],
     ) -> None:
         set_file, symbol = read_favorite_payload(payload)
-        self._run_favorite(set_file, symbol, action == "unfavorite")
-        self._launch_portfolio_build([command_id])
+        self.set_command_activity("moving_favorites")
+        try:
+            self._run_favorite(set_file, symbol, action == "unfavorite")
+            self._launch_portfolio_build([command_id])
+        finally:
+            self.set_command_activity(None)
 
     def _process_rebuild_portfolio_command(self, command_id: str) -> None:
         """Manual dashboard rebuild: sync Favorites files, then combined portfolio."""
@@ -479,21 +532,29 @@ class OptimizerHeartbeat:
     def _process_favorite_batch(self, first: dict[str, Any]) -> None:
         command_ids: list[str] = []
         command: dict[str, Any] | None = first
-        while command is not None:
-            command_id = str(command["id"])
-            try:
-                payload = command.get("payload")
-                set_file, symbol = read_favorite_payload(payload if isinstance(payload, dict) else {})
-                self._run_favorite(set_file, symbol, command["action"] == "unfavorite")
-                command_ids.append(command_id)
-            except Exception as error:  # noqa: BLE001
-                self._worker_store.mark_command_done(
-                    command_id=command_id, status="failed", error=str(error)
-                )
-                self._log(f"Favorite file move failed: {error}")
-            command = self._worker_store.claim_pending_command(favorite_only=True)
-        if command_ids:
-            self._launch_portfolio_build(command_ids)
+        self.set_command_activity("moving_favorites")
+        try:
+            while command is not None:
+                command_id = str(command["id"])
+                try:
+                    payload = command.get("payload")
+                    set_file, symbol = read_favorite_payload(
+                        payload if isinstance(payload, dict) else {}
+                    )
+                    self._run_favorite(
+                        set_file, symbol, command["action"] == "unfavorite"
+                    )
+                    command_ids.append(command_id)
+                except Exception as error:  # noqa: BLE001
+                    self._worker_store.mark_command_done(
+                        command_id=command_id, status="failed", error=str(error)
+                    )
+                    self._log(f"Favorite file move failed: {error}")
+                command = self._worker_store.claim_pending_command(favorite_only=True)
+            if command_ids:
+                self._launch_portfolio_build(command_ids)
+        finally:
+            self.set_command_activity(None)
 
     def _launch_portfolio_build(
         self,
@@ -508,7 +569,9 @@ class OptimizerHeartbeat:
         def runner() -> None:
             try:
                 if sync_favorites:
+                    self._set_portfolio_activity("syncing_favorites")
                     self._run_sync_favorites()
+                self._set_portfolio_activity("building_portfolio")
                 if company is None:
                     self._run_portfolio_build()
                 else:
@@ -526,8 +589,10 @@ class OptimizerHeartbeat:
             finally:
                 self._portfolio_busy = False
                 self._active_run = None
+                self._set_portfolio_activity(None)
 
         self._portfolio_busy = True
+        self.touch_heartbeat()
         thread = threading.Thread(target=runner, daemon=True)
         self._active_run = thread
         thread.start()
@@ -553,6 +618,7 @@ class OptimizerHeartbeat:
             try:
                 self._run_skip_robustness(parsed)
                 try:
+                    self._set_child_activity("building_portfolio")
                     self._run_portfolio_build()
                 except Exception as error:  # noqa: BLE001
                     self._log(f"Portfolio refresh failed: {error}")
@@ -571,8 +637,10 @@ class OptimizerHeartbeat:
             finally:
                 self.set_child_busy(False)
                 self._active_run = None
+                self.touch_heartbeat()
 
         self.set_child_busy(True)
+        self._set_child_activity("skip_robustness")
         thread = threading.Thread(target=runner, daemon=True)
         self._active_run = thread
         thread.start()
@@ -592,17 +660,21 @@ class OptimizerHeartbeat:
             payload=payload,
             random_id=self._random_id,
         )
-        self._worker_store.start_run(
-            command_id=command_id,
-            from_date=config.from_date,
-            to_date=config.to_date,
-            symbols=config.symbols,
-            timeframes=config.timeframes,
-            resume=config.resume,
-            run_id=run_id,
-        )
-        self._worker_store.mark_command_done(command_id=command_id, status="done")
-        self._launch_optimizer(config, run_id)
+        try:
+            self._worker_store.start_run(
+                command_id=command_id,
+                from_date=config.from_date,
+                to_date=config.to_date,
+                symbols=config.symbols,
+                timeframes=config.timeframes,
+                resume=config.resume,
+                run_id=run_id,
+            )
+            self._worker_store.mark_command_done(command_id=command_id, status="done")
+            self._launch_optimizer(config, run_id)
+        except Exception:
+            self._set_child_activity(None)
+            raise
 
     def _launch_optimizer(self, config: OptimizeConfig, run_id: str) -> None:
         import threading
@@ -615,9 +687,11 @@ class OptimizerHeartbeat:
             finally:
                 self.set_child_busy(False)
                 self._active_run = None
+                self.touch_heartbeat()
                 self._worker_store.set_worker_idle()
 
         self.set_child_busy(True)
+        self._set_child_activity("optimizing")
         thread = threading.Thread(target=runner, daemon=True)
         self._active_run = thread
         thread.start()
@@ -628,14 +702,22 @@ class OptimizerHeartbeat:
         self._worker_store.set_worker_idle()
 
     def _process_stop_command(self, command_id: str) -> None:
-        self._run_stop_steps()
-        self._worker_store.mark_command_done(command_id=command_id, status="done")
+        self.set_command_activity("stopping")
+        try:
+            self._run_stop_steps()
+            self._worker_store.mark_command_done(command_id=command_id, status="done")
+        finally:
+            self.set_command_activity(None)
 
     def _process_clean_command(self, command_id: str) -> None:
-        self._run_stop_steps()
-        self._run_clean()
-        self._worker_store.clear_optimization_data()
-        self._worker_store.mark_command_done(command_id=command_id, status="done")
+        self.set_command_activity("cleaning")
+        try:
+            self._run_stop_steps()
+            self._run_clean()
+            self._worker_store.clear_optimization_data()
+            self._worker_store.mark_command_done(command_id=command_id, status="done")
+        finally:
+            self.set_command_activity(None)
 
     def _process_switch_broker_command(
         self,
@@ -653,7 +735,7 @@ class OptimizerHeartbeat:
         if self._run_company_portfolio_build is None:
             raise ValueError("Broker portfolio refresh is not configured on this worker")
         self._switch_busy = True
-        self.touch_heartbeat()
+        self.set_command_activity("switching_broker")
         try:
             broker_state = switch_fn(account_id)
             self._broker_state = broker_state
@@ -672,7 +754,7 @@ class OptimizerHeartbeat:
             )
         finally:
             self._switch_busy = False
-            self.touch_heartbeat()
+            self.set_command_activity(None)
 
 
 RunSwitchBrokerFn = Callable[[str], dict[str, Any]]
