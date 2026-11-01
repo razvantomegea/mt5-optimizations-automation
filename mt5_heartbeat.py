@@ -299,7 +299,8 @@ class HeartbeatHost:
                 )
             self._heartbeat.set_broker_state(state)
             raise
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            log(f"Broker activation failed ({type(error).__name__}): {error}")
             message = "Broker activation failed; check the Docker worker logs"
             try:
                 state = self._broker_accounts.restore_after_failed_switch(message)

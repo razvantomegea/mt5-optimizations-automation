@@ -46,6 +46,8 @@ if [[ -n "$EXPECTED_VERSION" ]]; then
   [[ "${OPTIMIZER_IMAGE_VERSION:-}" == "$EXPECTED_VERSION" ]] || fail "OPTIMIZER_IMAGE_VERSION=${OPTIMIZER_IMAGE_VERSION:-} != $EXPECTED_VERSION"
 fi
 [[ -f /opt/optimizer/mt5_heartbeat.py ]] || fail "missing /opt/optimizer/mt5_heartbeat.py"
+[[ -f /opt/optimizer/mql5/TickPrefetch.mq5 ]] || fail "missing /opt/optimizer/mql5/TickPrefetch.mq5"
+[[ -f /opt/optimizer/mql5/SymbolCatalog.mq5 ]] || fail "missing /opt/optimizer/mql5/SymbolCatalog.mq5"
 [[ ! -e /opt/eas ]] || fail "/opt/eas exists; EA sources must be mounted, not baked"
 
 hit="$(first /opt/optimizer -name .git)"; [[ -z "$hit" ]] || fail "git metadata: $hit"
