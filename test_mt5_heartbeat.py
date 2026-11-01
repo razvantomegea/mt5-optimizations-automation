@@ -174,3 +174,53 @@ def test_bootstrap_keeps_accounts_file_error_after_default_activation(
     assert payload["symbols"] == ["EURUSD"]
     assert payload["error"]
     assert "Invalid" in payload["error"] or "accounts.json" in payload["error"]
+
+
+def test_portfolio_build_uses_only_active_broker_company(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = BrokerAccountManager(
+        accounts=[
+            BrokerAccountConfig("default", "FTMO", "FTMO-Server", "1", "pw"),
+            BrokerAccountConfig("pepperstone", "Pepperstone", "Pepperstone-Server", "2", "pw"),
+        ],
+        write_auth=lambda _account: Path("."),
+    )
+    manager.activate("pepperstone", skip_discovery=True)
+    host, _store = _host(broker_accounts=manager)
+    api = MagicMock()
+    refresh = MagicMock(return_value=[])
+    monkeypatch.setattr("mt5_heartbeat.load_repo_env", lambda: None)
+    monkeypatch.setattr("mt5_heartbeat.assert_optimizer_access", lambda: None)
+    monkeypatch.setattr("mt5_heartbeat.PositionRelayOptimizerApi.from_env", lambda: api)
+    monkeypatch.setattr("mt5_heartbeat.refresh_company_favorites_portfolios", refresh)
+
+    host.run_portfolio_build()
+
+    refresh.assert_called_once_with(
+        api, company="Pepperstone", terminal_company="Pepperstone"
+    )
+
+    refresh.return_value = [
+        {
+            "company": "Pepperstone",
+            "validation_state": "skipped",
+            "validation_failure_reason": "terminal on FTMO",
+        }
+    ]
+    with pytest.raises(RuntimeError, match="Portfolio skipped: terminal on FTMO"):
+        host.run_portfolio_build()
+
+
+def test_portfolio_build_rejects_missing_or_different_active_broker() -> None:
+    manager = BrokerAccountManager(
+        accounts=[BrokerAccountConfig("default", "FTMO", "FTMO-Server", "1", "pw")],
+        write_auth=lambda _account: Path("."),
+    )
+    host, _store = _host(broker_accounts=manager)
+    with pytest.raises(RuntimeError, match="active broker account"):
+        host.run_portfolio_build()
+
+    manager.activate("default", skip_discovery=True)
+    with pytest.raises(RuntimeError, match="does not match"):
+        host.run_portfolio_build(company="Pepperstone")

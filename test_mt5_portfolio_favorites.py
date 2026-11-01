@@ -311,6 +311,35 @@ def test_refresh_prepares_all_before_upsert(
     assert first_upsert_order >= 0
 
 
+@patch("mt5_portfolio_favorites._lookup_terminal_company")
+@patch("mt5_portfolio_favorites.build_portfolio_manifest")
+@patch("mt5_portfolio_favorites.run_combined_portfolio")
+def test_refresh_active_company_ignores_stale_terminal_cache(
+    combined_mock: MagicMock,
+    manifest_mock: MagicMock,
+    lookup_mock: MagicMock,
+) -> None:
+    api = MagicMock()
+    api.get_favorites.return_value = [
+        {"id": "strategy-a", "company": "FTMO"},
+        {"id": "strategy-b", "company": PEPPERSTONE},
+    ]
+    manifest_mock.return_value = _manifest(company=PEPPERSTONE)
+    combined_mock.return_value = _verified_result(company=PEPPERSTONE)
+
+    results = refresh_company_favorites_portfolios(
+        api, company=PEPPERSTONE, terminal_company=PEPPERSTONE
+    )
+
+    assert len(results) == 1
+    assert results[0]["company"] == PEPPERSTONE
+    lookup_mock.assert_not_called()
+    combined_mock.assert_called_once()
+    api.upsert_portfolio.assert_called_once()
+    api.clear_portfolio.assert_not_called()
+    api.reconcile_portfolios.assert_not_called()
+
+
 @patch("mt5_portfolio_favorites._lookup_terminal_company", return_value=None)
 @patch("mt5_portfolio_favorites.build_portfolio_manifest")
 @patch("mt5_portfolio_favorites.run_combined_portfolio")

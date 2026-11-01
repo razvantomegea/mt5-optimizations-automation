@@ -27,7 +27,9 @@ from mt5_paths import DEFAULT_BEST_DIR, DEFAULT_FAVORITES_DIR, resolve_terminal
 from mt5_env import load_repo_env
 from mt5_portfolio_favorites import (
     refresh_company_favorites_portfolios,
+    refresh_has_skipped,
     refresh_has_unavailable,
+    skipped_refresh_error,
     unavailable_refresh_error,
 )
 from mt5_position_relay_api import PositionRelayOptimizerApi
@@ -243,10 +245,18 @@ class HeartbeatHost:
         )
 
     def run_portfolio_build(self, *, company: str | None = None) -> None:
+        active_id = self._broker_accounts.state.active_account_id
+        if active_id is None:
+            raise RuntimeError("Cannot build portfolio without an active broker account")
+        active_company = self._broker_accounts.get_account(active_id).company
+        if company is not None and company.casefold() != active_company.casefold():
+            raise RuntimeError("Portfolio company does not match the active broker account")
         load_repo_env()
         assert_optimizer_access()
         api = PositionRelayOptimizerApi.from_env()
-        results = refresh_company_favorites_portfolios(api, company=company)
+        results = refresh_company_favorites_portfolios(
+            api, company=active_company, terminal_company=active_company
+        )
         if not results:
             log("Portfolio cleared (no favorites remain)")
             return
@@ -265,6 +275,8 @@ class HeartbeatHost:
             )
         if refresh_has_unavailable(results):
             raise RuntimeError(unavailable_refresh_error(results))
+        if refresh_has_skipped(results):
+            raise RuntimeError(skipped_refresh_error(results))
 
     def run_sync_favorites(self) -> None:
         """Copy dashboard Favorites from Best → Favorites before a manual rebuild."""

@@ -473,6 +473,7 @@ def refresh_company_favorites_portfolios(
     api: PositionRelayOptimizerApi,
     *,
     company: str | None = None,
+    terminal_company: str | None = None,
 ) -> list[dict[str, Any]]:
     """Rebuild company portfolio snapshots.
 
@@ -485,10 +486,12 @@ def refresh_company_favorites_portfolios(
 
     Companies whose broker differs from the terminal's current broker are
     ``skipped`` (existing snapshot left untouched, portfolio id kept in reconcile).
+    The heartbeat supplies its verified active company; standalone callers
+    fall back to the terminal server cache.
     """
     rows = normalize_favorite_export_rows(api.get_favorites())
     grouped = group_favorites_by_company(rows)
-    terminal_company = _lookup_terminal_company(grouped)
+    terminal_company = terminal_company or _lookup_terminal_company(grouped)
 
     if company is not None:
         resolved = resolve_favorite_company_for_portfolio(company)
