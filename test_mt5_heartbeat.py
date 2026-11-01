@@ -159,6 +159,14 @@ def test_bootstrap_keeps_accounts_file_error_after_default_activation(
         write_auth=lambda _a: Path("."),
     )
     host, _store = _host(broker_accounts=manager)
+
+    # Avoid resolve_terminal() — CI Linux has no MT5 install; Windows hosts may.
+    def fake_switch(account_id: str) -> dict:
+        state = manager.activate(account_id)
+        host._heartbeat.set_broker_state(state)
+        return state
+
+    monkeypatch.setattr(host, "run_switch_broker", fake_switch)
     host.bootstrap_default_account()
     payload = host._heartbeat.set_broker_state.call_args.args[0]
     assert payload["catalogStatus"] == "ready"
