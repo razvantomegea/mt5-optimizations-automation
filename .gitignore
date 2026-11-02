@@ -16,6 +16,6 @@ SetFiles/**
 configs/**
 reports/**
 generated_configs/**
-skip_robustness/**
+robustness_check/**
 validate_staging/**
 mt5_batch_runs.csv

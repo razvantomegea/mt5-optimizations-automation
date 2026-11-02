@@ -19,7 +19,7 @@ from mt5_broker_accounts import (
 from mt5_heartbeat_core import (
     OptimizeConfig,
     OptimizerHeartbeat,
-    SkipRobustnessCommand,
+    RobustnessCheckCommand,
     build_optimize_argv,
     create_optimizer_heartbeat,
 )
@@ -129,7 +129,7 @@ class HeartbeatHost:
                 return
             else:
                 # DB already dropped the favorite; local files may have been removed by
-                # skip-robustness fail cleanup.
+                # robustness-check fail cleanup.
                 log(f"Already absent for unfavorite: {set_file}")
                 return
         elif favorites_set.is_file():
@@ -180,14 +180,14 @@ class HeartbeatHost:
             detail = result.stderr.strip() or result.stdout.strip()
             raise RuntimeError(detail or "Favorite script failed")
 
-    def run_skip_robustness(self, command: SkipRobustnessCommand) -> None:
+    def run_robustness_check(self, command: RobustnessCheckCommand) -> None:
         from mt5_set_files import resolve_mt5_data_dir
-        from mt5_skip_robustness import (
+        from mt5_robustness_check import (
             DEFAULT_CURRENCY,
             DEFAULT_DEPOSIT,
             DEFAULT_LEVERAGE,
-            DEFAULT_SKIP_ROBUSTNESS_TIMEOUT_SEC,
-            run_skip_robustness_job,
+            DEFAULT_ROBUSTNESS_CHECK_TIMEOUT_SEC,
+            run_robustness_check_job,
         )
 
         best_set = DEFAULT_BEST_DIR / "sets" / command.set_file
@@ -197,7 +197,7 @@ class HeartbeatHost:
         elif fav_set.is_file():
             source = fav_set
         else:
-            raise RuntimeError(f"Set file not found for skip robustness: {command.set_file}")
+            raise RuntimeError(f"Set file not found for robustness check: {command.set_file}")
 
         from mt5_paths import mt5_portable_from_env
 
@@ -210,7 +210,7 @@ class HeartbeatHost:
             mt5_data=os.environ.get("MT5_DATA") or None,
         )
 
-        gate = run_skip_robustness_job(
+        gate = run_robustness_check_job(
             set_file=source,
             symbol=command.symbol,
             timeframe=command.timeframe,
@@ -231,7 +231,7 @@ class HeartbeatHost:
             deposit=command.deposit or DEFAULT_DEPOSIT,
             currency=command.currency or DEFAULT_CURRENCY,
             leverage=DEFAULT_LEVERAGE,
-            timeout_seconds=DEFAULT_SKIP_ROBUSTNESS_TIMEOUT_SEC,
+            timeout_seconds=DEFAULT_ROBUSTNESS_CHECK_TIMEOUT_SEC,
         )
         if gate.incomplete:
             status = "INCOMPLETE"
@@ -240,7 +240,7 @@ class HeartbeatHost:
         else:
             status = "FAIL"
         log(
-            f"Skip robustness {status} combos={gate.combo_count} "
+            f"Robustness check {status} combos={gate.combo_count} "
             f"max_DD={gate.max_combo_dd_pct} ceiling={gate.ceiling_dd_pct}"
         )
 
@@ -323,16 +323,18 @@ class HeartbeatHost:
 
     def bootstrap_default_account(self) -> None:
         """Recover interrupted commands, then activate optimizer.env default."""
-        try:
-            failed_count = self._heartbeat._worker_store.fail_orphaned_broker_switches()  # noqa: SLF001
-            if failed_count:
-                log(f"Failed {failed_count} orphaned processing broker switch(es)")
-            failed_count = self._heartbeat._worker_store.fail_orphaned_portfolio_commands()  # noqa: SLF001
-            if failed_count:
-                log(f"Failed {failed_count} orphaned processing portfolio command(s)")
-        except Exception as error:  # noqa: BLE001
-            log(f"Orphaned command recovery failed: {error}")
-            raise
+        # Each recovery is independent: an undeployed API op must not brick the worker.
+        for label, recover in (
+            ("broker switch", self._heartbeat._worker_store.fail_orphaned_broker_switches),  # noqa: SLF001
+            ("portfolio", self._heartbeat._worker_store.fail_orphaned_portfolio_commands),  # noqa: SLF001
+            ("robustness", self._heartbeat._worker_store.fail_orphaned_robustness_commands),  # noqa: SLF001
+        ):
+            try:
+                failed_count = recover()
+                if failed_count:
+                    log(f"Failed {failed_count} orphaned processing {label} command(s)")
+            except Exception as error:  # noqa: BLE001
+                log(f"Orphaned {label} command recovery skipped: {error}")
 
         if not self._broker_accounts.accounts:
             state = safe_broker_state_payload(self._broker_accounts.state)
@@ -419,8 +421,8 @@ def build_host() -> HeartbeatHost:
     def run_favorite(set_file: str, symbol: str, unfavorite: bool) -> None:
         host_holder["host"].run_favorite(set_file, symbol, unfavorite)
 
-    def run_skip_robustness(command: SkipRobustnessCommand) -> None:
-        host_holder["host"].run_skip_robustness(command)
+    def run_robustness_check(command: RobustnessCheckCommand) -> None:
+        host_holder["host"].run_robustness_check(command)
 
     def run_portfolio_build() -> None:
         host_holder["host"].run_portfolio_build()
@@ -443,7 +445,7 @@ def build_host() -> HeartbeatHost:
         run_portfolio_build=run_portfolio_build,
         run_company_portfolio_build=run_company_portfolio_build,
         run_sync_favorites=run_sync_favorites,
-        run_skip_robustness=run_skip_robustness,
+        run_robustness_check=run_robustness_check,
         run_switch_broker=run_switch_broker,
         log=log,
     )

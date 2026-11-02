@@ -10,7 +10,7 @@ from mt5_heartbeat_core import (
     build_optimize_argv,
     create_optimizer_heartbeat,
     read_favorite_payload,
-    read_skip_robustness_payload,
+    read_robustness_check_payload,
     read_start_payload,
     scaled_max_equity_drawdown_percent,
 )
@@ -44,7 +44,7 @@ def test_build_optimize_argv_includes_resume_flag() -> None:
     assert argv[-1] == "--resume"
 
 
-def test_build_optimize_argv_includes_no_skip_robustness() -> None:
+def test_build_optimize_argv_includes_no_robustness_check() -> None:
     config = OptimizeConfig(
         from_date="2016.07.02",
         to_date="2026.07.02",
@@ -53,17 +53,17 @@ def test_build_optimize_argv_includes_no_skip_robustness() -> None:
         strategies=["Classic"],
         optimization_mode="2",
         resume=False,
-        skip_robustness=False,
+        robustness_check=False,
     )
     argv = build_optimize_argv(
         config,
         script_path="mt5_batch_optimize.py",
         expert="MyEA.ex5",
     )
-    assert "--no-skip-robustness" in argv
+    assert "--no-robustness-check" in argv
 
 
-def test_build_optimize_argv_omits_no_skip_robustness_by_default() -> None:
+def test_build_optimize_argv_omits_no_robustness_check_by_default() -> None:
     config = OptimizeConfig(
         from_date="2016.07.02",
         to_date="2026.07.02",
@@ -78,11 +78,11 @@ def test_build_optimize_argv_omits_no_skip_robustness_by_default() -> None:
         script_path="mt5_batch_optimize.py",
         expert="MyEA.ex5",
     )
-    assert "--no-skip-robustness" not in argv
-    assert config.skip_robustness is True
+    assert "--no-robustness-check" not in argv
+    assert config.robustness_check is True
 
 
-def test_build_optimize_argv_resume_and_no_skip_robustness() -> None:
+def test_build_optimize_argv_resume_and_no_robustness_check() -> None:
     config = OptimizeConfig(
         from_date="2016.07.02",
         to_date="2026.07.02",
@@ -91,7 +91,7 @@ def test_build_optimize_argv_resume_and_no_skip_robustness() -> None:
         strategies=["Classic"],
         optimization_mode="1",
         resume=True,
-        skip_robustness=False,
+        robustness_check=False,
     )
     argv = build_optimize_argv(
         config,
@@ -99,7 +99,7 @@ def test_build_optimize_argv_resume_and_no_skip_robustness() -> None:
         expert="MyEA.ex5",
     )
     assert "--resume" in argv
-    assert "--no-skip-robustness" in argv
+    assert "--no-robustness-check" in argv
 
 
 def test_scaled_max_equity_drawdown_percent() -> None:
@@ -142,24 +142,24 @@ def test_read_start_payload_normalizes_strategies() -> None:
         },
     )
     assert config.strategies == ["Classic"]
-    assert config.skip_robustness is True
+    assert config.robustness_check is True
 
 
-def test_read_start_payload_skip_robustness_false() -> None:
+def test_read_start_payload_robustness_check_false() -> None:
     config = read_start_payload(
         action="start",
-        payload={**_start_payload(), "skipRobustness": False},
+        payload={**_start_payload(), "robustnessCheck": False},
     )
-    assert config.skip_robustness is False
+    assert config.robustness_check is False
 
 
-def test_read_start_payload_rejects_non_bool_skip_robustness() -> None:
+def test_read_start_payload_rejects_non_bool_robustness_check() -> None:
     import pytest
 
-    with pytest.raises(ValueError, match="skipRobustness"):
+    with pytest.raises(ValueError, match="robustnessCheck"):
         read_start_payload(
             action="start",
-            payload={**_start_payload(), "skipRobustness": "false"},
+            payload={**_start_payload(), "robustnessCheck": "false"},
         )
 
 
@@ -694,27 +694,27 @@ def _skip_payload() -> dict:
     }
 
 
-def test_read_skip_robustness_payload_rejects_negative_baseline() -> None:
+def test_read_robustness_check_payload_rejects_negative_baseline() -> None:
     import pytest
 
     with pytest.raises(ValueError, match="baselineDd"):
-        read_skip_robustness_payload({**_skip_payload(), "baselineDd": -1.5})
+        read_robustness_check_payload({**_skip_payload(), "baselineDd": -1.5})
 
 
-def test_read_skip_robustness_payload_accepts_zero_baseline() -> None:
-    parsed = read_skip_robustness_payload({**_skip_payload(), "baselineDd": 0})
+def test_read_robustness_check_payload_accepts_zero_baseline() -> None:
+    parsed = read_robustness_check_payload({**_skip_payload(), "baselineDd": 0})
     assert parsed.baseline_dd == 0.0
 
 
-def test_read_skip_robustness_payload_accepts_positive_baseline() -> None:
-    parsed = read_skip_robustness_payload(_skip_payload())
+def test_read_robustness_check_payload_accepts_positive_baseline() -> None:
+    parsed = read_robustness_check_payload(_skip_payload())
     assert parsed.baseline_dd == 11.4
     assert parsed.deposit is None
     assert parsed.currency is None
 
 
-def test_read_skip_robustness_payload_inherits_account_settings() -> None:
-    parsed = read_skip_robustness_payload(
+def test_read_robustness_check_payload_inherits_account_settings() -> None:
+    parsed = read_robustness_check_payload(
         {**_skip_payload(), "deposit": "25000", "currency": "eur"}
     )
     assert parsed.deposit == "25000"
@@ -722,18 +722,18 @@ def test_read_skip_robustness_payload_inherits_account_settings() -> None:
     assert parsed.scaled_risk == 2.0
 
 
-def test_read_skip_robustness_payload_rejects_non_positive_scaled_risk() -> None:
+def test_read_robustness_check_payload_rejects_non_positive_scaled_risk() -> None:
     import pytest
 
     with pytest.raises(ValueError, match="scaledRisk"):
-        read_skip_robustness_payload({**_skip_payload(), "scaledRisk": 0})
+        read_robustness_check_payload({**_skip_payload(), "scaledRisk": 0})
     with pytest.raises(ValueError, match="scaledRisk"):
-        read_skip_robustness_payload({**_skip_payload(), "scaledRisk": -1})
+        read_robustness_check_payload({**_skip_payload(), "scaledRisk": -1})
     with pytest.raises(ValueError, match="scaledRisk"):
-        read_skip_robustness_payload({**_skip_payload(), "scaledRisk": True})
+        read_robustness_check_payload({**_skip_payload(), "scaledRisk": True})
 
 
-def test_process_skip_robustness_launches_without_blocking() -> None:
+def test_process_robustness_check_launches_without_blocking() -> None:
     import threading
 
     worker_store = MagicMock()
@@ -752,13 +752,13 @@ def test_process_skip_robustness_launches_without_blocking() -> None:
         run_clean=MagicMock(),
         run_favorite=MagicMock(),
         run_portfolio_build=run_portfolio,
-        run_skip_robustness=run_skip,
+        run_robustness_check=run_skip,
     )
 
     heartbeat.process_command(
         {
             "id": "cmd-skip",
-            "action": "skip_robustness",
+            "action": "robustness_check",
             "payload": _skip_payload(),
         }
     )
@@ -774,7 +774,7 @@ def test_process_skip_robustness_launches_without_blocking() -> None:
     )
 
 
-def test_process_skip_robustness_marks_failed_on_error() -> None:
+def test_process_robustness_check_marks_failed_on_error() -> None:
     worker_store = MagicMock()
     run_skip = MagicMock(side_effect=RuntimeError("stress boom"))
     heartbeat = create_optimizer_heartbeat(
@@ -783,13 +783,13 @@ def test_process_skip_robustness_marks_failed_on_error() -> None:
         run_stop=MagicMock(),
         run_clean=MagicMock(),
         run_favorite=MagicMock(),
-        run_skip_robustness=run_skip,
+        run_robustness_check=run_skip,
     )
 
     heartbeat.process_command(
         {
             "id": "cmd-skip-fail",
-            "action": "skip_robustness",
+            "action": "robustness_check",
             "payload": _skip_payload(),
         }
     )

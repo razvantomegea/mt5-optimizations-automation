@@ -144,7 +144,7 @@ On Linux or Intel macOS, use `-v "$HOME/PositionRelay/optimizer/PortfolioSource:
 | `mt5_portfolio_favorites.py`      | Merge dashboard favorites into per-company portfolio snapshots                                        |
 | `mt5_portfolio_merge.py`          | Trade-by-trade portfolio merge helpers                                                                |
 | `mt5_favorite_strategy.py`        | Copy a survivor's `.set` + reports from `Best/` to `Favorites/`                                       |
-| `mt5_skip_robustness.py`          | Skip Robustness stress: skip-day×skip-month combos on real ticks                                      |
+| `mt5_robustness_check.py`         | Robustness Check stress: skip-day×skip-month combos on real ticks                                     |
 | `mt5_tester_runtime.py`           | Shared tester ini / report-path / terminal helpers                                                    |
 | `mt5_ea_inputs.py`                | Env-overridable EA input names and skip grids                                                         |
 | `mt5_step_usage.py`               | Excel workbook: which grid steps survivors used                                                       |
@@ -200,7 +200,7 @@ From **this folder**, run Python directly:
 | Sync favorites                   | `python mt5_sync_favorites.py`                                                                                                   |
 | Build portfolio                  | `python mt5_portfolio_favorites.py`                                                                                              |
 | Step-usage report                | `python mt5_step_usage.py`                                                                                                       |
-| Skip robustness (one Survivor)   | `python mt5_skip_robustness.py --set-file … --symbol … --timeframe … --from-date … --to-date … --baseline-dd … --expert …`       |
+| Robustness check (one Survivor)  | `python mt5_robustness_check.py --set-file … --symbol … --timeframe … --from-date … --to-date … --baseline-dd … --expert …`      |
 | Unit tests                       | `python -m pytest -q`                                                                                                            |
 
 Scripts detect the optimizer host `SetFiles/` folder first (`C:\PositionRelay\optimizer\SetFiles` on Windows, `$HOME/PositionRelay/optimizer/SetFiles` elsewhere), then the monorepo `EAs/SetFiles` source. Override with `MT5_SET_DIR` or `--validate-set-dir` for another folder. The old package-local `SetFiles/` copy is no longer used. `pnpm setfiles:sync` keeps custom host grids and backs up changed files under `.setfiles-sync-backups/` next to the mounted folder.
@@ -468,17 +468,17 @@ Override any column with `--col-sharpe`, `--col-recovery`, `--col-custom`, etc.
 
 **`best_survivors.csv`** — subset where `keep=true` (header-only when none pass).
 
-### Skip Robustness (calendar-skip stress)
+### Robustness Check (calendar-skip stress)
 
-After each job’s validate (unless `--no-skip-robustness`, or dashboard Start/Resume with **Run robustness after validate** unchecked → `skipRobustness: false`), the top **5** Survivors by `validation_score` are stress-tested automatically when their `.set` declares the configured skip-day/skip-month inputs (defaults `SKIP_TRADE_DAY` / `SKIP_MONTH`; override via `MT5_SKIP_*`):
+After each job’s validate (unless `--no-robustness-check`, or dashboard Start/Resume with **Run robustness check after validate** unchecked → `robustnessCheck: false`), the top **5** Survivors by `validation_score` are stress-tested automatically when their `.set` declares the configured skip-day/skip-month inputs (defaults `SKIP_TRADE_DAY` / `SKIP_MONTH`; override via `MT5_SKIP_*`):
 
 1. Freeze the winning `.set` (keep `SKIP_*=0` on the Survivor).
 2. Run complete optimization (`Optimization=1`, `Model=4`, `ForwardMode=0`) with only the configured skip grids (default 5×12 = 60 combos; count follows `MT5_SKIP_*_GRID`) at the Survivor’s scaled RISK and date window.
 3. **Gate:** every combo’s equity DD ≤ `realticks_equity_dd_pct` + **1.0** pp.
-4. **Pass:** `skip_robustness_pass=true` (Survivor unchanged, still no-skip).  
+4. **Pass:** `robustness_check_pass=true` (Survivor unchanged, still no-skip).  
    **Fail:** `reject_reason=robustness_failed`, `keep=false`, remove Best artifacts; auto-unfavorite if favorited.
 
-Dashboard: Passed/Favorites rows without stress show yellow **No stress** + **Stress test** button (manual, any pending Passed). Button hides after any robustness run. Domain terms: [CONTEXT.md](CONTEXT.md).
+Dashboard: Passed/Favorites rows without a robustness check use a yellow row background and a **Robustness check** button (manual, any pending Passed). After a pass the same control shows disabled **Robust**; after fail it hides. Domain terms: [CONTEXT.md](CONTEXT.md).
 
 ### Survivor output (`reports/Best/`)
 
@@ -519,7 +519,7 @@ Operators can run `mt5_batch_optimize.py` directly; results stay under `reports/
 | `validate_staging/`  | Temporary validation backtest files                     |
 | `mt5_batch_runs.csv` | Per-job status log (used by `--resume`)                 |
 | `configs/`           | Skip-robustness tester `.ini` files                     |
-| `skip_robustness/`   | Skip-robustness working files                           |
+| `robustness_check/`  | Skip-robustness working files                           |
 
 Use `--resume` to skip jobs whose reports already exist (**both** `report.xml` and `report.forward.xml` when forward mode is on). Incomplete pairs (back `.xml` without `.forward.xml`) are deleted automatically before re-optimization; validation is skipped until forward data exists. Deleting `mt5_batch_runs.csv` resets resume state.
 

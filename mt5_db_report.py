@@ -228,12 +228,12 @@ class OptimizationApiReporter:
             },
         )
 
-    def apply_skip_robustness(self, *, row: dict[str, Any], gate: Any) -> None:
-        """Patch dashboard result after Skip Robustness (not validation_result upsert)."""
+    def apply_robustness_check(self, *, row: dict[str, Any], gate: Any) -> None:
+        """Patch dashboard result after Robustness Check (not validation_result upsert)."""
         pass_id = parse_optional_int(row.get("pass_id"))
         if pass_id is None:
             print(
-                f"  WARNING: apply_skip_robustness skipped: invalid pass_id={row.get('pass_id')!r}",
+                f"  WARNING: apply_robustness_check skipped: invalid pass_id={row.get('pass_id')!r}",
                 file=sys.stderr,
             )
             return
@@ -243,7 +243,7 @@ class OptimizationApiReporter:
             pass_id=pass_id,
         )
         try:
-            self._api.apply_skip_robustness(
+            self._api.apply_robustness_check(
                 result_id=result_id,
                 passed=bool(gate.passed),
                 reject_reason=gate.reject_reason or None,
@@ -255,7 +255,7 @@ class OptimizationApiReporter:
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001
-            print(f"  WARNING: API apply_skip_robustness failed: {exc}", file=sys.stderr)
+            print(f"  WARNING: API apply_robustness_check failed: {exc}", file=sys.stderr)
 
     def run_completed(self, *, status: str = "completed", error: str = "") -> None:
         self._safe(

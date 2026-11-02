@@ -41,14 +41,14 @@ class OptimizeConfig:
     strategies: list[str]
     optimization_mode: str
     resume: bool
-    skip_robustness: bool = True
+    robustness_check: bool = True
     deposit: str = DEFAULT_DEPOSIT
     currency: str = DEFAULT_CURRENCY
     max_equity_drawdown_percent: float = DEFAULT_MAX_EQUITY_DRAWDOWN_PERCENT
 
 
 @dataclass(frozen=True)
-class SkipRobustnessCommand:
+class RobustnessCheckCommand:
     set_file: str
     symbol: str
     timeframe: str
@@ -69,7 +69,7 @@ RunFavoriteFn = Callable[[str, str, bool], None]
 RunPortfolioBuildFn = Callable[[], None]
 RunCompanyPortfolioBuildFn = Callable[[str], None]
 RunSyncFavoritesFn = Callable[[], None]
-RunSkipRobustnessFn = Callable[[SkipRobustnessCommand], None]
+RunRobustnessCheckFn = Callable[[RobustnessCheckCommand], None]
 
 
 # Bounded activity codes published on heartbeat — never paths, args, or logs.
@@ -80,7 +80,7 @@ WORKER_ACTIVITY_CODES = frozenset(
         "syncing_favorites",
         "building_portfolio",
         "switching_broker",
-        "skip_robustness",
+        "robustness_check",
         "stopping",
         "cleaning",
     }
@@ -100,6 +100,7 @@ class WorkerStore(Protocol):
     ) -> None: ...
     def fail_orphaned_broker_switches(self) -> int: ...
     def fail_orphaned_portfolio_commands(self) -> int: ...
+    def fail_orphaned_robustness_commands(self) -> int: ...
     def start_run(
         self,
         *,
@@ -150,8 +151,8 @@ def build_optimize_argv(config: OptimizeConfig, *, script_path: str, expert: str
     ]
     if config.resume:
         argv.append("--resume")
-    if not config.skip_robustness:
-        argv.append("--no-skip-robustness")
+    if not config.robustness_check:
+        argv.append("--no-robustness-check")
     return argv
 
 
@@ -209,13 +210,13 @@ def _read_validated_optimization_mode(payload: dict[str, Any]) -> str:
     return value.strip()
 
 
-def _read_skip_robustness(payload: dict[str, Any]) -> bool:
-    """Optional start/resume flag; default True (run auto top-5 Skip Robustness)."""
-    if "skipRobustness" not in payload:
+def _read_robustness_check(payload: dict[str, Any]) -> bool:
+    """Optional start/resume flag; default True (run auto top-5 Robustness Check)."""
+    if "robustnessCheck" not in payload:
         return True
-    value = payload.get("skipRobustness")
+    value = payload.get("robustnessCheck")
     if not isinstance(value, bool):
-        raise ValueError("start/resume skipRobustness must be a boolean")
+        raise ValueError("start/resume robustnessCheck must be a boolean")
     return value
 
 
@@ -274,7 +275,7 @@ def read_start_payload(*, action: str, payload: dict[str, Any]) -> OptimizeConfi
         strategies=_read_validated_strategies(payload),
         optimization_mode=_read_validated_optimization_mode(payload),
         resume=action == "resume",
-        skip_robustness=_read_skip_robustness(payload),
+        robustness_check=_read_robustness_check(payload),
         deposit=_read_deposit(payload),
         currency=_read_currency(payload),
         max_equity_drawdown_percent=_read_max_equity_drawdown_percent(payload),
@@ -308,37 +309,37 @@ def read_favorite_payload(payload: dict[str, Any]) -> tuple[str, str]:
     return set_file.strip(), normalized_symbol
 
 
-def read_skip_robustness_payload(payload: dict[str, Any]) -> SkipRobustnessCommand:
+def read_robustness_check_payload(payload: dict[str, Any]) -> RobustnessCheckCommand:
     set_file, symbol = read_favorite_payload(payload)
     timeframe = str(payload.get("timeframe") or "").strip().upper()
     if not TOKEN_PATTERN.match(timeframe):
-        raise ValueError("skip_robustness requires a valid timeframe")
+        raise ValueError("robustness_check requires a valid timeframe")
     from_date = str(payload.get("fromDate") or "").strip()
     to_date = str(payload.get("toDate") or "").strip()
     if not DATE_PATTERN.match(from_date) or not DATE_PATTERN.match(to_date):
-        raise ValueError("skip_robustness requires fromDate/toDate as YYYY.MM.DD")
+        raise ValueError("robustness_check requires fromDate/toDate as YYYY.MM.DD")
     baseline_raw = payload.get("baselineDd")
     try:
         baseline_dd = float(baseline_raw)
     except (TypeError, ValueError) as exc:
-        raise ValueError("skip_robustness requires baselineDd") from exc
+        raise ValueError("robustness_check requires baselineDd") from exc
     if not math.isfinite(baseline_dd):
-        raise ValueError("skip_robustness requires baselineDd")
+        raise ValueError("robustness_check requires baselineDd")
     if baseline_dd < 0:
-        raise ValueError("skip_robustness requires baselineDd")
+        raise ValueError("robustness_check requires baselineDd")
     scaled_raw = payload.get("scaledRisk")
     scaled_risk: float | None
     if scaled_raw is None:
         scaled_risk = None
     else:
         if isinstance(scaled_raw, bool):
-            raise ValueError("skip_robustness scaledRisk must be a finite number")
+            raise ValueError("robustness_check scaledRisk must be a finite number")
         try:
             scaled_risk = float(scaled_raw)
         except (TypeError, ValueError) as exc:
-            raise ValueError("skip_robustness scaledRisk must be a finite number") from exc
+            raise ValueError("robustness_check scaledRisk must be a finite number") from exc
         if not math.isfinite(scaled_risk) or scaled_risk <= 0:
-            raise ValueError("skip_robustness scaledRisk must be a finite number")
+            raise ValueError("robustness_check scaledRisk must be a finite number")
     result_id = str(payload.get("resultId") or "").strip()
     deposit: str | None = None
     currency: str | None = None
@@ -346,7 +347,7 @@ def read_skip_robustness_payload(payload: dict[str, Any]) -> SkipRobustnessComma
         deposit = _read_deposit(payload)
     if "currency" in payload and payload.get("currency") not in (None, ""):
         currency = _read_currency(payload)
-    return SkipRobustnessCommand(
+    return RobustnessCheckCommand(
         set_file=set_file,
         symbol=symbol,
         timeframe=timeframe,
@@ -372,7 +373,7 @@ class OptimizerHeartbeat:
         run_portfolio_build: RunPortfolioBuildFn | None = None,
         run_company_portfolio_build: RunCompanyPortfolioBuildFn | None = None,
         run_sync_favorites: RunSyncFavoritesFn | None = None,
-        run_skip_robustness: RunSkipRobustnessFn | None = None,
+        run_robustness_check: RunRobustnessCheckFn | None = None,
         log: LogFn | None = None,
         random_id: Callable[[], str] | None = None,
     ) -> None:
@@ -384,7 +385,7 @@ class OptimizerHeartbeat:
         self._run_portfolio_build = run_portfolio_build or (lambda: None)
         self._run_company_portfolio_build = run_company_portfolio_build
         self._run_sync_favorites = run_sync_favorites or (lambda: None)
-        self._run_skip_robustness = run_skip_robustness or (lambda _payload: None)
+        self._run_robustness_check = run_robustness_check or (lambda _payload: None)
         self._log = log or (lambda _message: None)
         self._random_id = random_id or (lambda: str(uuid.uuid4()))
         self._child_busy = False
@@ -444,7 +445,7 @@ class OptimizerHeartbeat:
 
     def shutdown(self) -> None:
         self._run_stop()
-        # Bound join so skip-robustness / long MT5 waits cannot block shutdown for hours.
+        # Bound join so robustness-check / long MT5 waits cannot block shutdown for hours.
         self.await_active_run(timeout=30.0)
 
     def poll_commands(self) -> None:
@@ -490,8 +491,8 @@ class OptimizerHeartbeat:
             if action == "rebuild_portfolio":
                 self._process_rebuild_portfolio_command(command_id)
                 return
-            if action == "skip_robustness":
-                self._process_skip_robustness_command(command_id, payload)
+            if action == "robustness_check":
+                self._process_robustness_check_command(command_id, payload)
                 return
             if action == "switch_broker":
                 self._process_switch_broker_command(command_id, payload)
@@ -506,11 +507,20 @@ class OptimizerHeartbeat:
                 error=message,
             )
             if action in {"start", "resume"}:
+                self.set_child_busy(False)
                 self._worker_store.fail_running_runs(error=message)
                 self._worker_store.set_worker_idle()
+            if action == "robustness_check":
+                # Launch may have set busy/activity before heartbeat failed —
+                # clear so the next idle poll is not stuck republishing it.
+                self.set_child_busy(False)
             if action == "switch_broker":
                 self._switch_busy = False
-                self.touch_heartbeat()
+            if action in {"start", "resume", "robustness_check", "switch_broker"}:
+                try:
+                    self.touch_heartbeat()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _process_favorite_command(
         self,
@@ -598,26 +608,26 @@ class OptimizerHeartbeat:
         self._active_run = thread
         thread.start()
 
-    def _process_skip_robustness_command(
+    def _process_robustness_check_command(
         self,
         command_id: str,
         payload: dict[str, Any],
     ) -> None:
         if self._child_busy:
-            raise RuntimeError("Cannot run skip_robustness while optimizer child is busy")
-        parsed = read_skip_robustness_payload(payload)
-        self._launch_skip_robustness(command_id, parsed)
+            raise RuntimeError("Cannot run robustness_check while optimizer child is busy")
+        parsed = read_robustness_check_payload(payload)
+        self._launch_robustness_check(command_id, parsed)
 
-    def _launch_skip_robustness(
+    def _launch_robustness_check(
         self,
         command_id: str,
-        parsed: SkipRobustnessCommand,
+        parsed: RobustnessCheckCommand,
     ) -> None:
         import threading
 
         def runner() -> None:
             try:
-                self._run_skip_robustness(parsed)
+                self._run_robustness_check(parsed)
                 try:
                     self._set_child_activity("building_portfolio")
                     self._run_portfolio_build()
@@ -629,7 +639,7 @@ class OptimizerHeartbeat:
                 )
             except Exception as error:  # noqa: BLE001
                 message = str(error)
-                self._log(f"Skip robustness exited abnormally: {message}")
+                self._log(f"Robustness check exited abnormally: {message}")
                 self._worker_store.mark_command_done(
                     command_id=command_id,
                     status="failed",
@@ -641,7 +651,11 @@ class OptimizerHeartbeat:
                 self.touch_heartbeat()
 
         self.set_child_busy(True)
-        self._set_child_activity("skip_robustness")
+        try:
+            self._set_child_activity("robustness_check")
+        except Exception:
+            self.set_child_busy(False)
+            raise
         thread = threading.Thread(target=runner, daemon=True)
         self._active_run = thread
         thread.start()
@@ -674,7 +688,7 @@ class OptimizerHeartbeat:
             self._worker_store.mark_command_done(command_id=command_id, status="done")
             self._launch_optimizer(config, run_id)
         except Exception:
-            self._set_child_activity(None)
+            self.set_child_busy(False)
             raise
 
     def _launch_optimizer(self, config: OptimizeConfig, run_id: str) -> None:
@@ -692,7 +706,11 @@ class OptimizerHeartbeat:
                 self._worker_store.set_worker_idle()
 
         self.set_child_busy(True)
-        self._set_child_activity("optimizing")
+        try:
+            self._set_child_activity("optimizing")
+        except Exception:
+            self.set_child_busy(False)
+            raise
         thread = threading.Thread(target=runner, daemon=True)
         self._active_run = thread
         thread.start()
@@ -771,7 +789,7 @@ def create_optimizer_heartbeat(
     run_portfolio_build: RunPortfolioBuildFn | None = None,
     run_company_portfolio_build: RunCompanyPortfolioBuildFn | None = None,
     run_sync_favorites: RunSyncFavoritesFn | None = None,
-    run_skip_robustness: RunSkipRobustnessFn | None = None,
+    run_robustness_check: RunRobustnessCheckFn | None = None,
     run_switch_broker: RunSwitchBrokerFn | None = None,
     log: LogFn | None = None,
     random_id: Callable[[], str] | None = None,
@@ -785,7 +803,7 @@ def create_optimizer_heartbeat(
         run_portfolio_build=run_portfolio_build or (lambda: None),
         run_company_portfolio_build=run_company_portfolio_build,
         run_sync_favorites=run_sync_favorites,
-        run_skip_robustness=run_skip_robustness,
+        run_robustness_check=run_robustness_check,
         log=log,
         random_id=random_id,
     )

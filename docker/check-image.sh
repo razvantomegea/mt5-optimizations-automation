@@ -54,7 +54,7 @@ hit="$(first /opt/optimizer -name .git)"; [[ -z "$hit" ]] || fail "git metadata:
 hit="$(first /opt/optimizer \( -name '.env*' -o -name '*.env' \))"; [[ -z "$hit" ]] || fail "env file: $hit"
 hit="$(first /opt/optimizer \( -name 'test_*.py' -o -name conftest.py \))"; [[ -z "$hit" ]] || fail "test file: $hit"
 hit="$(first /opt/optimizer/SetFiles -type f)"; [[ -z "$hit" ]] || fail "baked set file: $hit"
-for path in configs generated_configs skip_robustness validate_staging mt5_batch_runs.csv; do
+for path in configs generated_configs robustness_check validate_staging mt5_batch_runs.csv; do
   [[ ! -e "/opt/optimizer/$path" ]] || fail "local artifact: /opt/optimizer/$path"
 done
 

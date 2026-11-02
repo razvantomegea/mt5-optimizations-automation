@@ -23,6 +23,7 @@ def _host(
     store = worker_store or MagicMock()
     store.fail_orphaned_broker_switches.return_value = 0
     store.fail_orphaned_portfolio_commands.return_value = 0
+    store.fail_orphaned_robustness_commands.return_value = 0
     heartbeat = MagicMock()
     heartbeat._worker_store = store
     heartbeat._child_busy = False
@@ -50,6 +51,7 @@ def test_bootstrap_recovers_orphaned_commands_before_default_activation(
     host, store = _host(broker_accounts=manager)
     store.fail_orphaned_broker_switches.return_value = 1
     store.fail_orphaned_portfolio_commands.return_value = 2
+    store.fail_orphaned_robustness_commands.return_value = 1
     order: list[str] = []
 
     def track_fail() -> int:
@@ -60,25 +62,36 @@ def test_bootstrap_recovers_orphaned_commands_before_default_activation(
         order.append("recover_portfolio")
         return 2
 
+    def track_robustness() -> int:
+        order.append("recover_robustness")
+        return 1
+
     def track_switch(account_id: str) -> dict:
         order.append(f"switch:{account_id}")
         return manager.activate(account_id)
 
     store.fail_orphaned_broker_switches.side_effect = track_fail
     store.fail_orphaned_portfolio_commands.side_effect = track_portfolio
+    store.fail_orphaned_robustness_commands.side_effect = track_robustness
     monkeypatch.setattr(host, "run_switch_broker", track_switch)
 
     host.bootstrap_default_account()
-    assert order == ["recover_switches", "recover_portfolio", "switch:default"]
+    assert order == [
+        "recover_switches",
+        "recover_portfolio",
+        "recover_robustness",
+        "switch:default",
+    ]
 
 
-def test_bootstrap_reraises_when_orphan_recovery_fails() -> None:
-    host, store = _host(
-        broker_accounts=BrokerAccountManager(accounts=[]),
-    )
+def test_bootstrap_continues_when_orphan_recovery_fails() -> None:
+    manager = BrokerAccountManager(accounts=[])
+    host, store = _host(broker_accounts=manager)
     store.fail_orphaned_broker_switches.side_effect = RuntimeError("api down")
-    with pytest.raises(RuntimeError, match="api down"):
-        host.bootstrap_default_account()
+    store.fail_orphaned_portfolio_commands.side_effect = RuntimeError("api down")
+    store.fail_orphaned_robustness_commands.side_effect = RuntimeError("api down")
+    host.bootstrap_default_account()
+    host._heartbeat.set_broker_state.assert_called()
 
 
 def test_bootstrap_publishes_safe_error_without_accounts() -> None:

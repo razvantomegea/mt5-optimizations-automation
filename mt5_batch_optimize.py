@@ -2215,9 +2215,9 @@ def main() -> int:
         help="Run optimizations only, without per-job validation",
     )
     p.add_argument(
-        "--no-skip-robustness",
+        "--no-robustness-check",
         action="store_true",
-        help="After validate, skip auto top-5 Skip Robustness stress",
+        help="After validate, skip auto top-5 Robustness Check stress",
     )
 
     default_symbols = [
@@ -2687,9 +2687,9 @@ def _run_batch_jobs(
             survivors = sum(1 for r in rows if r.get("keep"))
             print(f"Validated {job.report_stem}: selected={len(rows)} survivors={survivors}")
             best_initialized = True
-            if survivors > 0 and not getattr(args, "no_skip_robustness", False):
+            if survivors > 0 and not getattr(args, "no_robustness_check", False):
                 try:
-                    from mt5_skip_robustness import stress_auto_top_survivors
+                    from mt5_robustness_check import stress_auto_top_survivors
 
                     timeout = (
                         0.0
@@ -2716,7 +2716,7 @@ def _run_batch_jobs(
                     stress_failures += sum(1 for gate in stress_results if not gate.passed)
                 except Exception as exc:  # noqa: BLE001
                     print(
-                        f"ERROR: skip robustness failed for {job.report_stem}: {exc}",
+                        f"ERROR: robustness check failed for {job.report_stem}: {exc}",
                         file=sys.stderr,
                     )
                     # Survivors already validated — continue batch, fail at end.
@@ -2734,7 +2734,7 @@ def _run_batch_jobs(
             )
         if stress_failures:
             print(
-                f"ERROR: skip robustness failed for {stress_failures} survivor(s)/job(s)",
+                f"ERROR: robustness check failed for {stress_failures} survivor(s)/job(s)",
                 file=sys.stderr,
             )
         return 1

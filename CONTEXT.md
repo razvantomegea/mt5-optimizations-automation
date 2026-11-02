@@ -40,8 +40,8 @@ _Avoid_: Market Favorite Product work; inventing portfolio TF filters; EA OnInit
 
 ### Survivor
 
-A parameter set that passed full validation and was kept in the final top-K ranking (`keep=true` in `best_survivors.csv`). Produced by the existing optimize/validate path with a **No-Skip Winning Set**. A later **Skip Robustness** step may update **Skip Robustness Status** on a subset of Survivors without changing how Survivors were first created.
-_Avoid_: requiring skip robustness inside the main validate path
+A parameter set that passed full validation and was kept in the final top-K ranking (`keep=true` in `best_survivors.csv`). Produced by the existing optimize/validate path with a **No-Skip Winning Set**. A later **Robustness Check** step may update **Robustness Check Status** on a subset of Survivors without changing how Survivors were first created.
+_Avoid_: requiring robustness check inside the main validate path
 
 ### Calmar Validation Gate
 
@@ -58,7 +58,7 @@ _Avoid_: soft-passing `holding_too_long`; confusing with `max_stagnation_days` (
 A validated row that failed **only** the return-quality reject (`low_calmar`): not a **Survivor**, amber “low return” in the dashboard, **not** included in parameter-stats aggregation. Orphan historical `low_cagr` (Calmar missing) remains Soft Pass. Live CLI = `--min-validation-calmar` (default 1). One-shot `low_cagr` migrator was run and deleted on purpose — do not restore.
 _Avoid_: treating Soft Pass as Passed/Survivor; soft-passing Sharpe/DD/risk-scaling/`holding_too_long` fails; leaving `low_cagr` as the live producer token; resurrecting the deleted migrator
 
-### Skip Robustness Optimization
+### Robustness Check Optimization
 
 A separate, complete optimization run on Every tick based on real ticks that freezes a **Survivor**'s winning parameters and permutates only `SKIP_TRADE_DAY` and `SKIP_MONTH` (60 **Skip Combinations**). Invoked by its own CLI/workflow step **after** `Best/` Survivors already exist. Stress-only — does not choose live skip values. Not Monte Carlo.
 _Avoid_: Monte Carlo; baking skip into the winning set; folding this into `mt5_batch_optimize` validate-before-keep
@@ -67,62 +67,62 @@ _Avoid_: Monte Carlo; baking skip into the winning set; folding this into `mt5_b
 
 One discrete pair from the skip grids `SKIP_TRADE_DAY=0||1||1||5||Y` (days 1–5) × `SKIP_MONTH=0||1||1||12||Y` (months 1–12): 5 × 12 = 60. Baseline no-skip values (`0`) are not part of the 60.
 
-### Skip Robustness Baseline DD
+### Robustness Check Baseline DD
 
-The Survivor's `realticks_equity_dd_pct` from the real-ticks validation backtest (model 4 at that Survivor's **scaled RISK**). Reference DD for the **Skip Robustness Gate**.
+The Survivor's `realticks_equity_dd_pct` from the real-ticks validation backtest (model 4 at that Survivor's **scaled RISK**). Reference DD for the **Robustness Check Gate**.
 _Avoid_: `ohlc_equity_dd_pct`; optimization-pass Equity DD %; the global validation ceiling (`target × 1.12`, e.g. 16.8 for target 15) unless coincidentally equal; unscaled RISK DD when scaling was applied
 
-### Skip Robustness DD Margin
+### Robustness Check DD Margin
 
-Fixed **+1.0 percentage point** allowance on top of **Skip Robustness Baseline DD** (absolute equity-DD points, not relative %). Example: baseline 11.4% → allowed ceiling 12.4%.
+Fixed **+1.0 percentage point** allowance on top of **Robustness Check Baseline DD** (absolute equity-DD points, not relative %). Example: baseline 11.4% → allowed ceiling 12.4%.
 _Avoid_: 1% relative (×1.01); applying the margin only to some combinations
 
-### Skip Robustness Gate
+### Robustness Check Gate
 
-Final filter in a **separate** script/step: every **Skip Combination**'s maximum equity drawdown must be ≤ **Skip Robustness Baseline DD** + **Skip Robustness DD Margin**. Result is recorded as **Skip Robustness Status** (pass vs `robustness_failed`). Main optimize/validate unchanged; only the selected top-N Survivors are stressed.
+Final filter in a **separate** script/step: every **Skip Combination**'s maximum equity drawdown must be ≤ **Robustness Check Baseline DD** + **Robustness Check DD Margin**. Result is recorded as **Robustness Check Status** (pass vs `robustness_failed`). Main optimize/validate unchanged; only the selected top-N Survivors are stressed.
 _Avoid_: soft-only with no CSV/dashboard update; average DD; best-of-60 DD; inlining into validate-before-keep; backfill
 
-### Skip Robustness Candidate Pool
+### Robustness Check Candidate Pool
 
 Two ways to enter skip stress:
 
 1. **Auto after validate:** per job, after Survivors exist, automatically stress the top `min(5, survivor_count)` by `validation_score` (**no backfill**).
-2. **Manual:** any **Skip Robustness Pending** Passed row via **Manual Skip Robustness Trigger** (incl. ranks beyond the auto top-5 and legacy favorites).
+2. **Manual:** any **Robustness Check Pending** Passed row via **Manual Robustness Check Trigger** (incl. ranks beyond the auto top-5 and legacy favorites).
    _Avoid_: backfilling ranks 6+ on auto fail; auto-stressing all survivors without operator intent for the rest
 
-### Skip Robustness Keep Limit
+### Robustness Check Keep Limit
 
 How many Survivors per job are selected for the **auto** post-validate stress: **5** (or `min(5, survivor_count)`). Rank key = existing **`validation_score`**. Does not block manual stress of other pending rows.
 _Avoid_: a second “return/risk” formula; treating keep-limit as “only 5 rows may ever be stressed”
 
-### Skip Robustness Status
+### Robustness Check Status
 
 Outcome recorded on a stressed Survivor in CSV and the optimizations dashboard:
 
-- **Pass:** keep `passed=true`; set `skip_robustness_pass=true` (new field/column).
+- **Pass:** keep `passed=true`; set `robustness_check_pass=true` (new field/column).
 - **Fail:** set `passed=false`, `reject_reason` includes `robustness_failed`; clear `keep` and remove from `best_survivors.csv`; clean up matching `Best/sets` + reports as implemented.
 - **Not run** (Survivors ranked below the top-5 stress set): leave as today — still Passed/`keep`, no robustness fields (or explicit `not_run` if stored).
   _Avoid_: staying on Passed after robustness fail; deleting untested ranks beyond the auto top-5; requiring robustness before first Survivor creation
 
-### Skip Robustness Run Context
+### Robustness Check Run Context
 
-**Skip Robustness Optimization** uses the same **scaled RISK** and the same `--from-date` / `--to-date` window as that Survivor’s real-ticks validation backtest. Tester: `Optimization=1` (complete), `Model=4` (Every tick based on real ticks), `ForwardMode=0` (full period, no forward split).
+**Robustness Check Optimization** uses the same **scaled RISK** and the same `--from-date` / `--to-date` window as that Survivor’s real-ticks validation backtest. Tester: `Optimization=1` (complete), `Model=4` (Every tick based on real ticks), `ForwardMode=0` (full period, no forward split).
 _Avoid_: unscaled/baseline RISK; a different date window; OHLC model; genetic optimization for skip stress; forward mode on the skip run
 
-### Skip Robustness Favorite Sync
+### Robustness Check Favorite Sync
 
-If a result is already favorited and later gets **Skip Robustness Status** fail, automatically unfavorite it (DB + Favorites file move/cleanup) and rebuild that company's favorites portfolio when that path applies. Favoriting before robustness has run remains allowed. New favorites require a broker **Company** on the tester report; portfolio snapshots are per company (`company:<slug>`), not a single merged `all-favorites` row.
-_Avoid_: leaving orphan favorites on `robustness_failed` rows; requiring `skip_robustness_pass=true` before any favorite (rejected alternative)
+If a result is already favorited and later gets **Robustness Check Status** fail, automatically unfavorite it (DB + Favorites file move/cleanup) and rebuild that company's favorites portfolio when that path applies. Favoriting before robustness has run remains allowed. New favorites require a broker **Company** on the tester report; portfolio snapshots are per company (`company:<slug>`), not a single merged `all-favorites` row.
+_Avoid_: leaving orphan favorites on `robustness_failed` rows; requiring `robustness_check_pass=true` before any favorite (rejected alternative)
 
-### Skip Robustness Pending
+### Robustness Check Pending
 
-A Passed result (including current favorites) that has **not** been skip-stressed yet. Dashboard shows this as a distinct pending/yellow state: passed, no robustness. Remains favorite-eligible. Ranks beyond the auto top-5 and legacy rows start here until a stress run completes.
+A Passed result (including current favorites) that has **not** been skip-stressed yet. Dashboard shows this as a distinct pending/yellow row background (no separate warning badge). Remains favorite-eligible. Ranks beyond the auto top-5 and legacy rows start here until a stress run completes.
 _Avoid_: treating pending as failed; hiding pending from Passed
 
-### Manual Skip Robustness Trigger
+### Manual Robustness Check Trigger
 
-Dashboard control labeled **Stress test**, shown **only** when the result is Passed **and** robustness has **not** been run (**Skip Robustness Pending**). Same interaction family as Favorite (enqueue worker → one **Skip Robustness Optimization**). If robustness already ran (pass or fail), **hide** the button — no re-run control ever.
-_Avoid_: "Re-run" label or control; showing Stress test after `skip_robustness_pass` or `robustness_failed`; requiring only a batch CLI with no per-row action
+Dashboard control labeled **Robustness check** on **Robustness Check Pending** Passed rows (yellow row background). Same interaction family as Favorite (enqueue worker → one **Robustness Check Optimization**). After a pass, the same control shows a disabled **Robust** label (no separate badge). After fail, hide it — no re-run control ever.
+_Avoid_: a separate “No robustness check” warning badge; "Re-run" label or control; clickable Robustness check after `robustness_check_pass` or `robustness_failed`; requiring only a batch CLI with no per-row action
 
 ### No-Skip Winning Set
 
@@ -172,12 +172,12 @@ Per Permutated parameter, the count (and distinct-symbol count and percentage) o
 ## Relationships
 
 - Main optimize/validate produces **Survivors** with **No-Skip Winning Sets**; SKIP\_\* stay fixed at 0 / not permutated on that path.
-- A **Skip Robustness Optimization** is a separate CLI/final step on existing **Survivors** (winning params frozen; only skip params permutated).
-- Per job, **auto** skip stress runs after that job’s validate on the top `min(5, survivor_count)` by `validation_score` (**no backfill**); **Manual Skip Robustness Trigger** covers any remaining **Skip Robustness Pending** row.
-- A **Skip Robustness Optimization** uses that Survivor's **Skip Robustness Run Context** and enumerates 60 **Skip Combinations**.
-- A **Skip Robustness Gate** requires each combination's equity DD ≤ **Skip Robustness Baseline DD** + **Skip Robustness DD Margin** (+1.0 pp); outcome is **Skip Robustness Status** (F1 fail / P1 pass / U1 not-run for ranks 6–15).
-- **Skip Robustness Pending** rows (yellow) are Passed without stress; **Manual Skip Robustness Trigger** can stress one row via dashboard→worker.
-- **Skip Robustness Favorite Sync** auto-unfavorites on robustness fail; pre-robustness favorites are allowed.
+- A **Robustness Check Optimization** is a separate CLI/final step on existing **Survivors** (winning params frozen; only skip params permutated).
+- Per job, **auto** skip stress runs after that job’s validate on the top `min(5, survivor_count)` by `validation_score` (**no backfill**); **Manual Robustness Check Trigger** covers any remaining **Robustness Check Pending** row.
+- A **Robustness Check Optimization** uses that Survivor's **Robustness Check Run Context** and enumerates 60 **Skip Combinations**.
+- A **Robustness Check Gate** requires each combination's equity DD ≤ **Robustness Check Baseline DD** + **Robustness Check DD Margin** (+1.0 pp); outcome is **Robustness Check Status** (F1 fail / P1 pass / U1 not-run for ranks 6–15).
+- **Robustness Check Pending** rows (yellow) are Passed without stress; **Manual Robustness Check Trigger** can stress one row via dashboard→worker.
+- **Robustness Check Favorite Sync** auto-unfavorites on robustness fail; pre-robustness favorites are allowed.
 - A **Base set** lives under one strategy folder and one **Chart Timeframe** folder.
 - A **Base set** variant encodes a **Higher Timeframe** via the resolved `CLASSIC_TREND_TIMEFRAME` enum (`TrendM15`, `TrendH4`, …), not via separate `HTF*`/`TrendCurrent` files.
 - **M5 Chart Support** applies to Classic — D1/W1 stay allowlisted opt-in **Chart Timeframes**, not defaults.
@@ -198,35 +198,35 @@ Per Permutated parameter, the count (and distinct-symbol count and percentage) o
 > **Dev:** "Where do we commit the new grids?"
 > **Domain expert:** "`EAs/SetFiles/` only, per **M5 Base-set Matrix** and **M5 Grid Provenance**. Package SetFiles stay local."
 >
-> **Dev:** "Is skip robustness part of normal validate?"
-> **Domain expert:** "No. Main opt/validate still builds **Survivors** with **No-Skip Winning Sets**. **Skip Robustness Optimization** is a final step: auto top-5 after each job, plus **Manual Skip Robustness Trigger** for **Skip Robustness Pending** (yellow) rows."
+> **Dev:** "Is robustness check part of normal validate?"
+> **Domain expert:** "No. Main opt/validate still builds **Survivors** with **No-Skip Winning Sets**. **Robustness Check Optimization** is a final step: auto top-5 after each job, plus **Manual Robustness Check Trigger** for **Robustness Check Pending** (yellow) rows."
 >
 > **Dev:** "Can I favorite before stress?"
-> **Domain expert:** "Yes. Pending stays favorite-eligible. If stress later fails, **Skip Robustness Favorite Sync** unfavorites. Pass sets `skip_robustness_pass`; fail sets `passed=false` / `validation_pass=false`, records `robustness_failed`, and does not retain Passed status."
+> **Domain expert:** "Yes. Pending stays favorite-eligible. If stress later fails, **Robustness Check Favorite Sync** unfavorites. Pass sets `robustness_check_pass`; fail sets `passed=false` / `validation_pass=false`, records `robustness_failed`, and does not retain Passed status."
 >
-> **Dev:** "When is the Stress test button visible?"
-> **Domain expert:** "Only on Passed rows that never ran robustness (**Skip Robustness Pending**, yellow). After any robustness run, hide it — no re-run."
+> **Dev:** "When is the Robustness check button visible?"
+> **Domain expert:** "Actionable **Robustness check** only on Passed rows that never ran robustness (**Robustness Check Pending**, yellow row). After pass, disabled **Robust** label; after fail, hide — no re-run."
 
 ## Flagged ambiguities
 
 - M5 means **Chart Timeframe** M5 (job period). Same-Chart-Timeframe Classic Higher Timeframe label is `TrendM5`; a longer Higher Timeframe than the chart uses `TrendM15` / `TrendH1` / `TrendH4` / `TrendD1`.
 - Docs in same change: root README + package README + validation string + constants comment (not code-only).
 - Grill closed 2026-08-02: shared understanding complete; ready for implementation plan / execute on request.
-- "Monte Carlo" in the request meant **Skip Robustness Optimization** / **Skip Robustness Gate** — not a stochastic simulation.
-- Baseline equity DD = **Skip Robustness Baseline DD** (`realticks_equity_dd_pct`) — resolved.
-- Margin = **Skip Robustness DD Margin** (+1.0 pp absolute) — resolved.
+- "Monte Carlo" in the request meant **Robustness Check Optimization** / **Robustness Check Gate** — not a stochastic simulation.
+- Baseline equity DD = **Robustness Check Baseline DD** (`realticks_equity_dd_pct`) — resolved.
+- Margin = **Robustness Check DD Margin** (+1.0 pp absolute) — resolved.
 - Winning `.set` = **No-Skip Winning Set** (`SKIP_*=0`); skip run is stress-only; main path does not permute SKIP — resolved.
 - Candidate selection = top `min(5, N)` Survivors by `validation_score` per job; **no backfill** — resolved (supersedes earlier backfill-C).
-- **Skip Robustness Run Context** = scaled RISK + same from/to dates + real ticks — resolved.
+- **Robustness Check Run Context** = scaled RISK + same from/to dates + real ticks — resolved.
 - Invoke = separate CLI/final step; status written to CSV + optimizations dashboard — resolved.
-- On fail: `passed=false` + `robustness_failed`, clear keep / `best_survivors` + Best artifact cleanup (F1); on pass: `skip_robustness_pass=true` (P1); untested ranks beyond the auto top-5 unchanged (U1) — resolved.
+- On fail: `passed=false` + `robustness_failed`, clear keep / `best_survivors` + Best artifact cleanup (F1); on pass: `robustness_check_pass=true` (P1); untested ranks beyond the auto top-5 unchanged (U1) — resolved.
 - Skip opt tester = complete + real ticks + no forward (Optimization=1, Model=4, ForwardMode=0) — resolved.
-- Favorites on fail = auto-unfavorite + portfolio rebuild (**Skip Robustness Favorite Sync**, option A) — resolved.
-- Untested / legacy Passed = **Skip Robustness Pending** (yellow); favorite-eligible; per-row **Manual Skip Robustness Trigger** — resolved.
+- Favorites on fail = auto-unfavorite + portfolio rebuild (**Robustness Check Favorite Sync**, option A) — resolved.
+- Untested / legacy Passed = **Robustness Check Pending** (yellow); favorite-eligible; per-row **Manual Robustness Check Trigger** — resolved.
 - Invoke = **both**: auto top-5 after **each job’s** validate (option C+A chain) **and** manual button — resolved.
-- Re-run = never; **Stress test** button only while Passed + robustness not run; hide once robustness has run (pass or fail) — resolved.
+- Re-run = never; actionable **Robustness check** only while Passed + robustness not run; after pass show disabled **Robust**; after fail hide — resolved.
 - Code note: validation today has no coded OHLC↔realticks 1% slack; +1.0 pp is skip-gate only.
-- Grill closed 2026-08-05: Skip Robustness shared understanding complete; ready for implementation plan / execute on request.
+- Grill closed 2026-08-05: Robustness Check shared understanding complete; ready for implementation plan / execute on request.
 - **Calmar Validation Gate** grill closed 2026-08-12: shared understanding complete; ready for implementation plan / execute on request.
   - Gate = Calmar ≥ 1 (replaces CAGR); score still multiplies Calmar; CAGR logged only.
   - Reject/Soft Pass live token = `low_calmar`; soft-pass also accepts orphan `low_cagr` when Calmar missing.

@@ -218,6 +218,18 @@ class PositionRelayOptimizerApi:
         except (TypeError, ValueError):
             return 0
 
+    def fail_orphaned_robustness_commands(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failOrphanedRobustnessCommands"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
     def start_run(
         self,
         *,
@@ -261,7 +273,7 @@ class PositionRelayOptimizerApi:
     def clear_optimization_data(self) -> None:
         self._request("POST", "/api/optimizer/worker", body={"op": "clearData"})
 
-    def apply_skip_robustness(
+    def apply_robustness_check(
         self,
         *,
         result_id: str,
@@ -273,7 +285,7 @@ class PositionRelayOptimizerApi:
         ceiling_dd_pct: float,
     ) -> None:
         body: dict[str, Any] = {
-            "op": "applySkipRobustness",
+            "op": "applyRobustnessCheck",
             "resultId": result_id,
             "passed": passed,
             "comboCount": combo_count,
