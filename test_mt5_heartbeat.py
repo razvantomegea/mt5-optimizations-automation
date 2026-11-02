@@ -22,6 +22,7 @@ def _host(
 ) -> tuple[HeartbeatHost, MagicMock]:
     store = worker_store or MagicMock()
     store.fail_orphaned_broker_switches.return_value = 0
+    store.fail_orphaned_portfolio_commands.return_value = 0
     heartbeat = MagicMock()
     heartbeat._worker_store = store
     heartbeat._child_busy = False
@@ -31,7 +32,7 @@ def _host(
     return host, store
 
 
-def test_bootstrap_recovers_orphaned_switches_before_default_activation(
+def test_bootstrap_recovers_orphaned_commands_before_default_activation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     accounts = [
@@ -48,21 +49,27 @@ def test_bootstrap_recovers_orphaned_switches_before_default_activation(
     )
     host, store = _host(broker_accounts=manager)
     store.fail_orphaned_broker_switches.return_value = 1
+    store.fail_orphaned_portfolio_commands.return_value = 2
     order: list[str] = []
 
     def track_fail() -> int:
-        order.append("recover")
+        order.append("recover_switches")
         return 1
+
+    def track_portfolio() -> int:
+        order.append("recover_portfolio")
+        return 2
 
     def track_switch(account_id: str) -> dict:
         order.append(f"switch:{account_id}")
         return manager.activate(account_id)
 
     store.fail_orphaned_broker_switches.side_effect = track_fail
+    store.fail_orphaned_portfolio_commands.side_effect = track_portfolio
     monkeypatch.setattr(host, "run_switch_broker", track_switch)
 
     host.bootstrap_default_account()
-    assert order == ["recover", "switch:default"]
+    assert order == ["recover_switches", "recover_portfolio", "switch:default"]
 
 
 def test_bootstrap_reraises_when_orphan_recovery_fails() -> None:

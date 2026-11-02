@@ -322,13 +322,16 @@ class HeartbeatHost:
             raise BrokerAccountsError(message) from None
 
     def bootstrap_default_account(self) -> None:
-        """Recover orphaned switches, then activate optimizer.env default."""
+        """Recover interrupted commands, then activate optimizer.env default."""
         try:
             failed_count = self._heartbeat._worker_store.fail_orphaned_broker_switches()  # noqa: SLF001
             if failed_count:
                 log(f"Failed {failed_count} orphaned processing broker switch(es)")
+            failed_count = self._heartbeat._worker_store.fail_orphaned_portfolio_commands()  # noqa: SLF001
+            if failed_count:
+                log(f"Failed {failed_count} orphaned processing portfolio command(s)")
         except Exception as error:  # noqa: BLE001
-            log(f"Orphaned broker-switch recovery failed: {error}")
+            log(f"Orphaned command recovery failed: {error}")
             raise
 
         if not self._broker_accounts.accounts:
