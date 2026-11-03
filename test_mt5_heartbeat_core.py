@@ -253,6 +253,8 @@ def test_process_stop_command_runs_stop_steps() -> None:
 
     run_stop.assert_called_once()
     worker_store.mark_running_runs_stopped.assert_called_once()
+    worker_store.fail_interrupted_commands_on_stop.assert_called_once()
+    worker_store.set_worker_idle.assert_called_once()
     worker_store.mark_command_done.assert_called_with(
         command_id="cmd-stop",
         status="done",
@@ -608,6 +610,7 @@ def test_poll_commands_allows_stop_while_portfolio_busy() -> None:
 
     heartbeat.poll_commands()
     run_stop.assert_called_once()
+    worker_store.fail_interrupted_commands_on_stop.assert_called_once()
     worker_store.mark_command_done.assert_any_call(
         command_id="cmd-stop", status="done"
     )

@@ -230,6 +230,18 @@ class PositionRelayOptimizerApi:
         except (TypeError, ValueError):
             return 0
 
+    def fail_interrupted_commands_on_stop(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failInterruptedOnStop"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
     def start_run(
         self,
         *,

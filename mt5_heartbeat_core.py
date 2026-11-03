@@ -101,6 +101,7 @@ class WorkerStore(Protocol):
     def fail_orphaned_broker_switches(self) -> int: ...
     def fail_orphaned_portfolio_commands(self) -> int: ...
     def fail_orphaned_robustness_commands(self) -> int: ...
+    def fail_interrupted_commands_on_stop(self) -> int: ...
     def start_run(
         self,
         *,
@@ -718,6 +719,7 @@ class OptimizerHeartbeat:
     def _run_stop_steps(self) -> None:
         self._run_stop()
         self._worker_store.mark_running_runs_stopped()
+        self._worker_store.fail_interrupted_commands_on_stop()
         self._worker_store.set_worker_idle()
 
     def _process_stop_command(self, command_id: str) -> None:
