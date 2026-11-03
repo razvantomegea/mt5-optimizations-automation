@@ -117,6 +117,8 @@ Dashboard runs use the `Classic` strategy, so grids must be at `SetFiles/Classic
 
 On Linux or Intel macOS, use `-v "$HOME/PositionRelay/optimizer/PortfolioSource:/opt/eas:ro" \` instead. Recreate the container so the mount takes effect. Without the source, the portfolio command fails with an explicit "source not available" error. Subscribers running their own `.ex5` can optimize, validate, and favorite, but not build portfolios.
 
+Combined-portfolio certification reads the EA's `FILE_COMMON` equity JSON via `mt5_common_files_dir()`. On native Windows that is `%APPDATA%\MetaQuotes\Terminal\Common\Files`. In the Docker image the entrypoint sets `APPDATA` to `$WINEPREFIX/drive_c/users/root/AppData/Roaming` (and the Python helper falls back the same way) so a successful tester run is not mis-reported as a missing export.
+
 ### Container CLI helpers
 
 | Workflow        | Command                                                                  |
