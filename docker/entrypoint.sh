@@ -6,6 +6,9 @@ export WINEPREFIX="${WINEPREFIX:-/opt/wine-prefix}"
 export WINEARCH=win64
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
 export DISPLAY="${DISPLAY:-:99}"
+# Linux-side Python reads MT5 FILE_COMMON exports via APPDATA. Wine writes them
+# under the prefix; without this, portfolio equity looks missing after a good test.
+export APPDATA="${APPDATA:-${WINEPREFIX}/drive_c/users/root/AppData/Roaming}"
 
 MT5_HOME="${MT5_HOME:-/opt/mt5}"
 WORK_DIR="${WORK_DIR:-/opt/optimizer}"

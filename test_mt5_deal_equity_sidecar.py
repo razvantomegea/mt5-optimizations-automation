@@ -5,6 +5,7 @@ from mt5_deal_equity_sidecar import (
     is_matching_realticks_artifact,
     is_matching_strategy_artifact,
     load_deal_equity_sidecar,
+    mt5_common_files_dir,
     resolve_deal_equity_sidecar_path,
 )
 
@@ -69,4 +70,47 @@ def test_copy_source_none_keeps_existing_dest_sidecar(tmp_path: Path) -> None:
 
     assert result == dest
     assert dest.is_file()
+
+
+def test_mt5_common_files_dir_uses_appdata(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.delenv("WINEPREFIX", raising=False)
+
+    assert mt5_common_files_dir() == (
+        tmp_path / "MetaQuotes" / "Terminal" / "Common" / "Files"
+    )
+
+
+def test_mt5_common_files_dir_falls_back_to_wineprefix(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setenv("WINEPREFIX", str(tmp_path / "wine"))
+    monkeypatch.setenv("USER", "root")
+
+    assert mt5_common_files_dir() == (
+        tmp_path
+        / "wine"
+        / "drive_c"
+        / "users"
+        / "root"
+        / "AppData"
+        / "Roaming"
+        / "MetaQuotes"
+        / "Terminal"
+        / "Common"
+        / "Files"
+    )
+
+
+def test_mt5_common_files_dir_prefers_appdata_over_wineprefix(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path / "native"))
+    monkeypatch.setenv("WINEPREFIX", str(tmp_path / "wine"))
+
+    assert mt5_common_files_dir() == (
+        tmp_path / "native" / "MetaQuotes" / "Terminal" / "Common" / "Files"
+    )
 

@@ -26,9 +26,28 @@ def resolve_deal_equity_sidecar_path(report_path: Path) -> Path:
 
 
 def mt5_common_files_dir() -> Path:
-    """MetaQuotes Terminal Common\\Files (FILE_COMMON target)."""
-    appdata = Path(os.environ.get("APPDATA", ""))
-    return appdata / "MetaQuotes" / "Terminal" / "Common" / "Files"
+    """MetaQuotes Terminal Common\\Files (FILE_COMMON target).
+
+    Native Windows sets ``APPDATA``. Linux Wine workers often leave it unset;
+    fall back to ``$WINEPREFIX/drive_c/users/<user>/AppData/Roaming`` so
+    FILE_COMMON exports (portfolio equity, deal-equity sidecars) are found.
+    """
+    appdata = os.environ.get("APPDATA", "").strip()
+    if not appdata:
+        wineprefix = os.environ.get("WINEPREFIX", "").strip()
+        if wineprefix:
+            username = (
+                os.environ.get("USERNAME") or os.environ.get("USER") or "root"
+            ).strip() or "root"
+            appdata = str(
+                Path(wineprefix)
+                / "drive_c"
+                / "users"
+                / username
+                / "AppData"
+                / "Roaming"
+            )
+    return Path(appdata) / "MetaQuotes" / "Terminal" / "Common" / "Files"
 
 
 def resolve_common_deal_equity_export() -> Path:
