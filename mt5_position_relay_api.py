@@ -310,6 +310,35 @@ class PositionRelayOptimizerApi:
             body["maxComboDdPct"] = max_combo_dd_pct
         self._request("POST", "/api/optimizer/worker", body=body)
 
+    def report_workload(
+        self,
+        *,
+        command_ids: list[str],
+        segment: str,
+        sequence: int,
+        status: str,
+        phase: str | None,
+        elapsed_ms: int,
+        context_key: str | None,
+        display: dict[str, Any],
+    ) -> None:
+        """Best-effort command telemetry. Failures are logged and never raised."""
+        body: dict[str, Any] = {
+            "op": "workloadProgress",
+            "commandIds": command_ids,
+            "segment": segment,
+            "sequence": sequence,
+            "status": status,
+            "phase": phase,
+            "elapsedMs": elapsed_ms,
+            "contextKey": context_key,
+            "display": display,
+        }
+        try:
+            self._request("POST", "/api/optimizer/worker", body=body)
+        except Exception as exc:  # noqa: BLE001 — telemetry must not change command outcome
+            print(f"WARNING: workloadProgress failed: {exc}", file=sys.stderr)
+
     def claim_pending_command(
         self, *, interruptible_only: bool = False, favorite_only: bool = False,
         stop_only: bool = False,

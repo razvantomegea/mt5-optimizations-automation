@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -69,7 +72,7 @@ RunFavoriteFn = Callable[[str, str, bool], None]
 RunPortfolioBuildFn = Callable[[], None]
 RunCompanyPortfolioBuildFn = Callable[[str], None]
 RunSyncFavoritesFn = Callable[[], None]
-RunRobustnessCheckFn = Callable[[RobustnessCheckCommand], None]
+RunRobustnessCheckFn = Callable[..., Any]
 
 
 # Bounded activity codes published on heartbeat — never paths, args, or logs.
@@ -121,6 +124,190 @@ class WorkerStore(Protocol):
         self, *, interruptible_only: bool = False, favorite_only: bool = False,
         stop_only: bool = False,
     ) -> dict[str, Any] | None: ...
+    def report_workload(
+        self,
+        *,
+        command_ids: list[str],
+        segment: str,
+        sequence: int,
+        status: str,
+        phase: str | None,
+        elapsed_ms: int,
+        context_key: str | None,
+        display: dict[str, Any],
+    ) -> None:
+        """Send a command workload event through the worker API."""
+        ...
+
+
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_WORKLOAD_MAX_ELAPSED_MS = 365 * 24 * 60 * 60 * 1000
+
+
+def _call_accepting(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Forward telemetry kwargs only when the callable names them.
+
+    Catch-all ``**kwargs`` (including test doubles) keep the previous call shape.
+    """
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args)
+    explicit = {
+        key: value for key, value in kwargs.items() if key in signature.parameters
+    }
+    return fn(*args, **explicit)
+
+
+class CommandWorkloadEnvelope:
+    """Best-effort command timing. A terminal status is sticky, including cancellation."""
+
+    def __init__(
+        self,
+        *,
+        report: Callable[..., None],
+        command_ids: list[str],
+        segment: str,
+        workflow: str,
+        phase: str | None,
+        display: dict[str, Any],
+        broker_id: str | None,
+        required: tuple[str, ...],
+        clock: Callable[[], float],
+    ) -> None:
+        self.command_ids = list(command_ids)
+        self.segment = segment
+        self._workflow = workflow
+        self._phase = phase
+        self._display = _safe_workload_display(display)
+        self._broker_id = _safe_broker_id(broker_id)
+        self._required = required
+        self._report = report
+        self._clock = clock
+        self._started = clock()
+        self._sequence = 0
+        self._status = "running"
+        self._context_key: str | None = None
+        self._parts: dict[str, str] = {}
+        self._context_locked = False
+        self._terminal = False
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        """Emit the initial running state for the command segment."""
+        self._emit("running")
+
+    def phase(self, phase: str) -> None:
+        """Emit progress when the command enters a new phase."""
+        with self._lock:
+            if self._terminal:
+                return
+            self._phase = phase
+        self._emit("running")
+
+    def set_broker_id(self, broker_id: str | None) -> None:
+        """Set the broker account used to build the timing context."""
+        with self._lock:
+            if self._terminal or self._context_locked:
+                return
+            safe = _safe_broker_id(broker_id)
+            if safe:
+                self._broker_id = safe
+
+    def offer_digest(self, part: str, digest: str | None) -> None:
+        """One null-to-key transition once every required digest and the broker id exist."""
+        try:
+            if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+                return
+            with self._lock:
+                if self._terminal or self._context_locked or part in self._parts:
+                    return
+                self._parts[part] = digest
+                if not self._broker_id or any(name not in self._parts for name in self._required):
+                    return
+                from mt5_db_report import workload_context_key
+
+                self._context_key = workload_context_key(
+                    {
+                        "kind": "command",
+                        "workflow": self._workflow,
+                        "segment": self.segment,
+                        "brokerId": self._broker_id,
+                        "inputs": dict(self._parts),
+                    }
+                )
+                self._context_locked = True
+                status = self._status
+            self._emit(status)
+        except Exception:
+            return
+
+    def finish(self, status: str) -> None:
+        """Emit the terminal status and close the command segment."""
+        with self._lock:
+            if self._terminal:
+                return
+            self._terminal = True
+            self._status = status
+        self._emit(status)
+
+    def close(self) -> None:
+        """Terminal failed only when the caller has not already published a status."""
+        self.finish("failed")
+
+    def _emit(self, status: str) -> None:
+        """Report a sequenced command event with elapsed time and context."""
+        with self._lock:
+            if self._terminal and status != self._status:
+                return
+            if not self.command_ids or len(self.command_ids) > 1000:
+                return
+            self._sequence += 1
+            elapsed_ms = int((self._clock() - self._started) * 1000)
+            if elapsed_ms < 0:
+                elapsed_ms = 0
+            elif elapsed_ms > _WORKLOAD_MAX_ELAPSED_MS:
+                elapsed_ms = _WORKLOAD_MAX_ELAPSED_MS
+            payload = {
+                "command_ids": list(self.command_ids),
+                "segment": self.segment,
+                "sequence": self._sequence,
+                "status": status,
+                "phase": self._phase,
+                "elapsed_ms": elapsed_ms,
+                "context_key": self._context_key,
+                "display": dict(self._display),
+            }
+        try:
+            self._report(**payload)
+        except Exception:
+            return
+
+
+def _safe_broker_id(value: str | None) -> str | None:
+    """Return a broker ID only when it fits the workload format."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 64 or any(char.isspace() for char in text):
+        return None
+    return text
+
+
+def _safe_workload_display(display: dict[str, Any]) -> dict[str, Any]:
+    """Keep only bounded fields allowed in the workload display."""
+    safe: dict[str, Any] = {}
+    limits = {"symbol": 128, "timeframe": 32, "paramFile": 256, "action": 64}
+    for key, limit in limits.items():
+        value = display.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            if text and len(text) <= limit:
+                safe[key] = text
+    count = display.get("count")
+    if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 1000:
+        safe["count"] = count
+    return safe
 
 
 def build_optimize_argv(config: OptimizeConfig, *, script_path: str, expert: str) -> list[str]:
@@ -398,6 +585,7 @@ class OptimizerHeartbeat:
         self._child_activity: str | None = None
         self._active_run: Any = None
         self._broker_state: dict[str, Any] | None = None
+        self._workload_envelopes: list[CommandWorkloadEnvelope] = []
 
     def set_child_busy(self, busy: bool) -> None:
         self._child_busy = busy
@@ -523,23 +711,76 @@ class OptimizerHeartbeat:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _report_command_workload(self, **payload: Any) -> None:
+        """Send command telemetry on a best-effort basis."""
+        report = getattr(self._worker_store, "report_workload", None)
+        if not callable(report):
+            return
+        try:
+            report(**payload)
+        except Exception as exc:  # noqa: BLE001 — telemetry never changes the command
+            self._log(f"Workload telemetry failed: {exc}")
+
+    def _workload_broker_id(self) -> str | None:
+        """Read the selected broker ID for workload timing context."""
+        state = self._broker_state
+        if not isinstance(state, dict):
+            return None
+        account_id = state.get("activeAccountId")
+        return account_id if isinstance(account_id, str) else None
+
+    def _open_workload(
+        self,
+        *,
+        command_ids: list[str],
+        segment: str,
+        workflow: str,
+        phase: str | None,
+        display: dict[str, Any],
+        required: tuple[str, ...],
+    ) -> CommandWorkloadEnvelope:
+        """Create and start tracking a command workload segment."""
+        envelope = CommandWorkloadEnvelope(
+            report=self._report_command_workload,
+            command_ids=command_ids,
+            segment=segment,
+            workflow=workflow,
+            phase=phase,
+            display=display,
+            broker_id=self._workload_broker_id(),
+            required=required,
+            clock=time.monotonic,
+        )
+        self._workload_envelopes.append(envelope)
+        envelope.start()
+        return envelope
+
+    def _cancel_open_workloads(self) -> None:
+        """Close tracked command segments with cancelled status."""
+        for envelope in list(self._workload_envelopes):
+            envelope.finish("cancelled")
+
     def _process_favorite_command(
         self,
         command_id: str,
         action: str,
         payload: dict[str, Any],
     ) -> None:
-        set_file, symbol = read_favorite_payload(payload)
         self.set_command_activity("moving_favorites")
         try:
-            self._run_favorite(set_file, symbol, action == "unfavorite")
+            self._run_favorite_move(command_id, action, payload)
             self._launch_portfolio_build([command_id])
         finally:
             self.set_command_activity(None)
 
     def _process_rebuild_portfolio_command(self, command_id: str) -> None:
         """Manual dashboard rebuild: sync Favorites files, then combined portfolio."""
-        self._launch_portfolio_build([command_id], sync_favorites=True)
+        self._launch_portfolio_build(
+            [command_id],
+            sync_favorites=True,
+            segment="work",
+            workflow="rebuild_portfolio",
+        )
 
     def _process_favorite_batch(self, first: dict[str, Any]) -> None:
         command_ids: list[str] = []
@@ -550,11 +791,10 @@ class OptimizerHeartbeat:
                 command_id = str(command["id"])
                 try:
                     payload = command.get("payload")
-                    set_file, symbol = read_favorite_payload(
-                        payload if isinstance(payload, dict) else {}
-                    )
-                    self._run_favorite(
-                        set_file, symbol, command["action"] == "unfavorite"
+                    self._run_favorite_move(
+                        command_id,
+                        str(command["action"]),
+                        payload if isinstance(payload, dict) else {},
                     )
                     command_ids.append(command_id)
                 except Exception as error:  # noqa: BLE001
@@ -568,37 +808,96 @@ class OptimizerHeartbeat:
         finally:
             self.set_command_activity(None)
 
+    def _run_favorite_move(
+        self,
+        command_id: str,
+        action: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Move one favorite file and report progress for that segment."""
+        envelope = self._open_workload(
+            command_ids=[command_id],
+            segment="move",
+            workflow=action,
+            phase="moving",
+            display={"action": action},
+            required=("input",),
+        )
+        try:
+            set_file, symbol = read_favorite_payload(payload)
+            envelope._display = _safe_workload_display(
+                {"action": action, "symbol": symbol, "paramFile": set_file}
+            )
+            _call_accepting(
+                self._run_favorite,
+                set_file,
+                symbol,
+                action == "unfavorite",
+                on_workload_context=lambda digest: envelope.offer_digest("input", digest),
+            )
+            envelope.finish("succeeded")
+        except Exception:
+            envelope.finish("failed")
+            raise
+        finally:
+            envelope.close()
+
     def _launch_portfolio_build(
         self,
         command_ids: list[str],
         *,
         sync_favorites: bool = False,
         company: str | None = None,
+        segment: str = "build",
+        workflow: str = "portfolio",
+        envelope: CommandWorkloadEnvelope | None = None,
     ) -> None:
+        # Timer starts before the thread so setup is part of the measured rebuild.
+        workload = envelope or self._open_workload(
+            command_ids=command_ids,
+            segment=segment,
+            workflow=workflow,
+            phase="syncing" if sync_favorites else "building",
+            display={"action": workflow, "count": len(command_ids)},
+            required=("manifest",),
+        )
 
-        import threading
+        def on_manifest(digest: str | None) -> None:
+            """Attach the portfolio manifest digest to the active build."""
+            workload.offer_digest("manifest", digest)
 
         def runner() -> None:
             try:
                 if sync_favorites:
                     self._set_portfolio_activity("syncing_favorites")
-                    self._run_sync_favorites()
+                    workload.phase("syncing")
+                    _call_accepting(self._run_sync_favorites)
                 self._set_portfolio_activity("building_portfolio")
+                workload.phase("building")
                 if company is None:
-                    self._run_portfolio_build()
+                    _call_accepting(
+                        self._run_portfolio_build, on_workload_context=on_manifest
+                    )
                 else:
                     assert self._run_company_portfolio_build is not None
-                    self._run_company_portfolio_build(company)
+                    _call_accepting(
+                        self._run_company_portfolio_build,
+                        company,
+                        on_workload_context=on_manifest,
+                    )
+                workload.finish("succeeded")
                 for command_id in command_ids:
                     self._worker_store.mark_command_done(command_id=command_id, status="done")
             except Exception as error:  # noqa: BLE001
                 message = str(error)
                 self._log(f"Portfolio refresh failed: {message}")
+                workload.finish("failed")
                 for command_id in command_ids:
                     self._worker_store.mark_command_done(
                         command_id=command_id, status="failed", error=message
                     )
             finally:
+                workload.close()
                 self._portfolio_busy = False
                 self._active_run = None
                 self._set_portfolio_activity(None)
@@ -626,14 +925,61 @@ class OptimizerHeartbeat:
     ) -> None:
         import threading
 
+        envelope = self._open_workload(
+            command_ids=[command_id],
+            segment="work",
+            workflow="robustness_check",
+            phase="robustness_check",
+            display={
+                "action": "robustness_check",
+                "symbol": parsed.symbol,
+                "timeframe": parsed.timeframe,
+                "paramFile": parsed.set_file,
+            },
+            required=("base", "manifest"),
+        )
+        self.set_child_busy(True)
+        try:
+            self._set_child_activity("robustness_check")
+        except Exception:
+            envelope.finish("failed")
+            envelope.close()
+            self.set_child_busy(False)
+            raise
+
         def runner() -> None:
             try:
-                self._run_robustness_check(parsed)
+                gate = _call_accepting(
+                    self._run_robustness_check,
+                    parsed,
+                    on_workload_context=lambda digest: envelope.offer_digest("base", digest),
+                )
+                # Truncated/incomplete execution must not train timing samples.
+                incomplete = bool(getattr(gate, "incomplete", False))
+                if incomplete:
+                    envelope.finish("failed")
                 try:
                     self._set_child_activity("building_portfolio")
-                    self._run_portfolio_build()
+                    envelope.phase("building")
+                    _call_accepting(
+                        self._run_portfolio_build,
+                        on_workload_context=lambda digest: envelope.offer_digest(
+                            "manifest", digest
+                        ),
+                    )
                 except Exception as error:  # noqa: BLE001
                     self._log(f"Portfolio refresh failed: {error}")
+                    # Rebuild telemetry fails even though the robustness command stays done.
+                    envelope.finish("failed")
+                    envelope.close()
+                    self._worker_store.mark_command_done(
+                        command_id=command_id,
+                        status="done",
+                    )
+                    return
+                if not incomplete:
+                    envelope.finish("succeeded")
+                envelope.close()
                 self._worker_store.mark_command_done(
                     command_id=command_id,
                     status="done",
@@ -641,6 +987,8 @@ class OptimizerHeartbeat:
             except Exception as error:  # noqa: BLE001
                 message = str(error)
                 self._log(f"Robustness check exited abnormally: {message}")
+                envelope.finish("failed")
+                envelope.close()
                 self._worker_store.mark_command_done(
                     command_id=command_id,
                     status="failed",
@@ -651,12 +999,6 @@ class OptimizerHeartbeat:
                 self._active_run = None
                 self.touch_heartbeat()
 
-        self.set_child_busy(True)
-        try:
-            self._set_child_activity("robustness_check")
-        except Exception:
-            self.set_child_busy(False)
-            raise
         thread = threading.Thread(target=runner, daemon=True)
         self._active_run = thread
         thread.start()
@@ -671,33 +1013,43 @@ class OptimizerHeartbeat:
             raise RuntimeError("Optimizer already running")
 
         config = read_start_payload(action=action, payload=payload)
-        run_id = _resolve_run_id(
+        # Client may propose an id (resume reuses; start may generate a provisional
+        # uuid). Server startRun is authoritative — launch with its returned runId.
+        proposed_run_id = _resolve_run_id(
             action=action,
             payload=payload,
             random_id=self._random_id,
         )
         try:
-            self._worker_store.start_run(
+            run_id = self._worker_store.start_run(
                 command_id=command_id,
                 from_date=config.from_date,
                 to_date=config.to_date,
                 symbols=config.symbols,
                 timeframes=config.timeframes,
                 resume=config.resume,
-                run_id=run_id,
+                run_id=proposed_run_id,
             )
             self._worker_store.mark_command_done(command_id=command_id, status="done")
-            self._launch_optimizer(config, run_id)
+            self._launch_optimizer(config, run_id, attempt_id=command_id)
         except Exception:
             self.set_child_busy(False)
             raise
 
-    def _launch_optimizer(self, config: OptimizeConfig, run_id: str) -> None:
+    def _launch_optimizer(
+        self,
+        config: OptimizeConfig,
+        run_id: str,
+        attempt_id: str | None = None,
+    ) -> None:
         import threading
 
         def runner() -> None:
             try:
-                self._run_optimize(config, run_id)
+                # run_id stays the server-authoritative id. attempt_id is the accepted command.
+                _call_accepting(
+                    self._run_optimize, config, run_id, attempt_id=attempt_id
+                )
             except Exception as error:  # noqa: BLE001
                 self._log(f"Optimizer run exited abnormally: {error}")
             finally:
@@ -717,6 +1069,9 @@ class OptimizerHeartbeat:
         thread.start()
 
     def _run_stop_steps(self) -> None:
+        # Cancel open envelopes while parents are still processing, then preserve
+        # the existing stop, fail-interrupted, and idle order.
+        self._cancel_open_workloads()
         self._run_stop()
         self._worker_store.mark_running_runs_stopped()
         self._worker_store.fail_interrupted_commands_on_stop()
@@ -755,6 +1110,14 @@ class OptimizerHeartbeat:
             raise ValueError("Broker switching is not configured on this worker")
         if self._run_company_portfolio_build is None:
             raise ValueError("Broker portfolio refresh is not configured on this worker")
+        envelope = self._open_workload(
+            command_ids=[command_id],
+            segment="work",
+            workflow="switch_broker",
+            phase="switching_broker",
+            display={"action": "switch_broker"},
+            required=("base", "manifest"),
+        )
         self._switch_busy = True
         self.set_command_activity("switching_broker")
         try:
@@ -770,9 +1133,20 @@ class OptimizerHeartbeat:
             )
             if not isinstance(company, str) or not company.strip():
                 raise ValueError("Activated broker has no company for portfolio refresh")
+            envelope.set_broker_id(account_id)
+            from mt5_db_report import canonical_sha256
+
+            envelope.offer_digest("base", canonical_sha256({"accountId": account_id}))
             self._launch_portfolio_build(
-                [command_id], sync_favorites=True, company=company
+                [command_id],
+                sync_favorites=True,
+                company=company,
+                envelope=envelope,
             )
+        except Exception:
+            envelope.finish("failed")
+            envelope.close()
+            raise
         finally:
             self._switch_busy = False
             self.set_command_activity(None)

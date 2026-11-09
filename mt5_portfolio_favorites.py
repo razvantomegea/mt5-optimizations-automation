@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,48 @@ from mt5_portfolio_merge import (
 from mt5_position_relay_api import PositionRelayOptimizerApi
 from mt5_position_relay_auth import assert_optimizer_access
 from mt5_set_files import resolve_mt5_data_dir
+
+
+WorkloadContextFn = Callable[[str], None]
+
+
+def _canonical_sha256(value: Any) -> str:
+    """Hash a stable JSON representation of portfolio workload inputs."""
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def empty_portfolio_workload_digest() -> str:
+    """Stable digest for a favorites clear. No ids or timestamps."""
+    return _canonical_sha256({"emptyPortfolio": True})
+
+
+def portfolio_manifest_workload_digest(manifest: Any) -> str:
+    """SHA256 of the manifest with non-semantic ids omitted."""
+    payload = manifest.to_dict()
+    semantic = {key: value for key, value in payload.items() if key != "portfolio_id"}
+    strategies = []
+    for strategy in payload.get("strategies") or []:
+        if isinstance(strategy, dict):
+            strategies.append(
+                {
+                    key: value
+                    for key, value in strategy.items()
+                    if key not in {"result_id", "magic", "report_stem"}
+                }
+            )
+    semantic["strategies"] = strategies
+    return _canonical_sha256(semantic)
+
+
+def _notify_workload_context(callback: WorkloadContextFn | None, digest: str) -> None:
+    """Report the digest without letting telemetry failure stop the build."""
+    if callback is None:
+        return
+    try:
+        callback(digest)
+    except Exception:
+        return
 
 
 @dataclass(frozen=True)
@@ -245,6 +289,7 @@ def prepare_company_verified_portfolio(
     *,
     company: str,
     rows: list[dict[str, Any]],
+    on_workload_context: WorkloadContextFn | None = None,
 ) -> PreparedCompanyPortfolio:
     """Build one shared-account real-tick tester snapshot for a company.
 
@@ -257,6 +302,9 @@ def prepare_company_verified_portfolio(
         manifest = build_portfolio_manifest(rows, company=company)
     except PortfolioManifestError as exc:
         raise ValueError(str(exc)) from exc
+    _notify_workload_context(
+        on_workload_context, portfolio_manifest_workload_digest(manifest)
+    )
     combined = run_combined_portfolio(manifest)
     return PreparedCompanyPortfolio(
         portfolio_id=manifest.portfolio_id,
@@ -346,9 +394,14 @@ def _prepare_company_or_unavailable(
     *,
     company: str,
     rows: list[dict[str, Any]],
+    on_workload_context: WorkloadContextFn | None = None,
 ) -> PreparedCompanyPortfolio:
     try:
-        return prepare_company_verified_portfolio(company=company, rows=rows)
+        return prepare_company_verified_portfolio(
+            company=company,
+            rows=rows,
+            on_workload_context=on_workload_context,
+        )
     except BrokerMismatchError:
         raise
     except (ValueError, RuntimeError) as exc:
@@ -431,6 +484,7 @@ def _prepare_group_for_refresh(
     group: FavoriteCompanyGroup,
     *,
     terminal_company: str | None,
+    on_workload_context: WorkloadContextFn | None = None,
 ) -> tuple[PreparedCompanyPortfolio, str | None, bool]:
     """Prepare one company. Returns (prepared, updated_terminal_company, upsert)."""
     skip_reason = _should_skip_company(
@@ -453,6 +507,7 @@ def _prepare_group_for_refresh(
         prepared = _prepare_company_or_unavailable(
             company=group.company,
             rows=group.rows,
+            on_workload_context=on_workload_context,
         )
         return prepared, terminal_company, True
     except BrokerMismatchError as exc:
@@ -474,6 +529,7 @@ def refresh_company_favorites_portfolios(
     *,
     company: str | None = None,
     terminal_company: str | None = None,
+    on_workload_context: WorkloadContextFn | None = None,
 ) -> list[dict[str, Any]]:
     """Rebuild company portfolio snapshots.
 
@@ -499,10 +555,14 @@ def refresh_company_favorites_portfolios(
         match = next((g for g in grouped if g.portfolio_id == portfolio_id), None)
         if match is None:
             api.clear_portfolio(portfolio_id=portfolio_id)
+            _notify_workload_context(
+                on_workload_context, empty_portfolio_workload_digest()
+            )
             return []
         prepared, _terminal, should_upsert = _prepare_group_for_refresh(
             match,
             terminal_company=terminal_company,
+            on_workload_context=on_workload_context,
         )
         if should_upsert:
             generated_at = api.upsert_portfolio(prepared.payload)
@@ -511,6 +571,7 @@ def refresh_company_favorites_portfolios(
 
     if not rows:
         api.clear_portfolio(all_portfolios=True)
+        _notify_workload_context(on_workload_context, empty_portfolio_workload_digest())
         return []
 
     # Build every replacement payload before any write. Input errors and MT5
@@ -524,6 +585,7 @@ def refresh_company_favorites_portfolios(
         prepared, current_terminal, should_upsert = _prepare_group_for_refresh(
             group,
             terminal_company=current_terminal,
+            on_workload_context=on_workload_context,
         )
         prepared_items.append((prepared, should_upsert))
 

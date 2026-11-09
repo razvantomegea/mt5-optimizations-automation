@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from pathlib import Path
 
 from mt5_broker_accounts import (
     DEFAULT_ACCOUNT_ID,
@@ -49,6 +52,25 @@ def log(message: str) -> None:
     print(f"[mt5-heartbeat] {time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())}Z {message}")
 
 
+def _sha256_file(path: Path) -> str:
+    """Hash the contents used to identify a workload input."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_broker_id(value: str | None) -> str | None:
+    """Normalize the broker account ID for workload context."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 64 or any(char.isspace() for char in text):
+        return None
+    return text
+
+
 class HeartbeatHost:
     def __init__(
         self,
@@ -74,7 +96,12 @@ class HeartbeatHost:
             raise RuntimeError("MT5_EXPERT is required in .env for dashboard Start/Resume")
         return expert
 
-    def run_optimize(self, config: OptimizeConfig, run_id: str) -> None:
+    def run_optimize(
+        self,
+        config: OptimizeConfig,
+        run_id: str,
+        attempt_id: str | None = None,
+    ) -> None:
         argv = [
             sys.executable,
             *build_optimize_argv(
@@ -89,7 +116,11 @@ class HeartbeatHost:
         if mt5_portable_from_env():
             argv.append("--portable")
 
-        process = subprocess.Popen(argv, cwd=str(PACKAGE_ROOT), env=self._optimizer_env(run_id))
+        process = subprocess.Popen(
+            argv,
+            cwd=str(PACKAGE_ROOT),
+            env=self._optimizer_env(run_id, attempt_id),
+        )
         self.set_child_process(process)
         return_code = process.wait()
         self.set_child_process(None)
@@ -117,7 +148,13 @@ class HeartbeatHost:
         if result.returncode != 0:
             raise RuntimeError(f"mt5_clean_cache.py exited with code {result.returncode}")
 
-    def run_favorite(self, set_file: str, symbol: str, unfavorite: bool) -> None:
+    def run_favorite(
+        self,
+        set_file: str,
+        symbol: str,
+        unfavorite: bool,
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
         favorites_set = DEFAULT_FAVORITES_DIR / "sets" / set_file
         best_set = DEFAULT_BEST_DIR / "sets" / set_file
 
@@ -125,6 +162,9 @@ class HeartbeatHost:
             if favorites_set.is_file():
                 source_set = favorites_set
             elif best_set.is_file():
+                self._publish_move_digest(
+                    best_set, unfavorite=True, on_workload_context=on_workload_context
+                )
                 log(f"Already in Best/: {set_file}")
                 return
             else:
@@ -133,6 +173,9 @@ class HeartbeatHost:
                 log(f"Already absent for unfavorite: {set_file}")
                 return
         elif favorites_set.is_file():
+            self._publish_move_digest(
+                favorites_set, unfavorite=False, on_workload_context=on_workload_context
+            )
             log(f"Already in Favorites/: {set_file}")
             return
         else:
@@ -148,6 +191,10 @@ class HeartbeatHost:
                 raise RuntimeError(
                     f"Set file not found under {DEFAULT_BEST_DIR / 'sets'}: {set_file}"
                 )
+
+        self._publish_move_digest(
+            source_set, unfavorite=unfavorite, on_workload_context=on_workload_context
+        )
 
         argv = [
             sys.executable,
@@ -180,7 +227,11 @@ class HeartbeatHost:
             detail = result.stderr.strip() or result.stdout.strip()
             raise RuntimeError(detail or "Favorite script failed")
 
-    def run_robustness_check(self, command: RobustnessCheckCommand) -> None:
+    def run_robustness_check(
+        self,
+        command: RobustnessCheckCommand,
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
         from mt5_set_files import resolve_mt5_data_dir
         from mt5_robustness_check import (
             DEFAULT_CURRENCY,
@@ -198,6 +249,8 @@ class HeartbeatHost:
             source = fav_set
         else:
             raise RuntimeError(f"Set file not found for robustness check: {command.set_file}")
+
+        self._publish_robustness_digest(source, command, on_workload_context)
 
         from mt5_paths import mt5_portable_from_env
 
@@ -243,8 +296,14 @@ class HeartbeatHost:
             f"Robustness check {status} combos={gate.combo_count} "
             f"max_DD={gate.max_combo_dd_pct} ceiling={gate.ceiling_dd_pct}"
         )
+        return gate
 
-    def run_portfolio_build(self, *, company: str | None = None) -> None:
+    def run_portfolio_build(
+        self,
+        *,
+        company: str | None = None,
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
         active_id = self._broker_accounts.state.active_account_id
         if active_id is None:
             raise RuntimeError("Cannot build portfolio without an active broker account")
@@ -254,8 +313,14 @@ class HeartbeatHost:
         load_repo_env()
         assert_optimizer_access()
         api = PositionRelayOptimizerApi.from_env()
+        refresh_kwargs: dict[str, Callable[[str], None]] = {}
+        if on_workload_context is not None:
+            refresh_kwargs["on_workload_context"] = on_workload_context
         results = refresh_company_favorites_portfolios(
-            api, company=active_company, terminal_company=active_company
+            api,
+            company=active_company,
+            terminal_company=active_company,
+            **refresh_kwargs,
         )
         if not results:
             log("Portfolio cleared (no favorites remain)")
@@ -398,19 +463,78 @@ class HeartbeatHost:
             self._child_process.terminate()
         self._heartbeat.shutdown()
 
-    @staticmethod
-    def _optimizer_env(run_id: str) -> dict[str, str]:
+    def _optimizer_env(self, run_id: str, attempt_id: str | None = None) -> dict[str, str]:
         env = os.environ.copy()
+        # Server-authoritative run id. The attempt id is a separate non-secret command UUID.
         env["OPTIMIZATION_RUN_ID"] = run_id
+        if attempt_id:
+            env["POSITIONRELAY_WORKLOAD_ATTEMPT_ID"] = attempt_id
+        else:
+            env.pop("POSITIONRELAY_WORKLOAD_ATTEMPT_ID", None)
+        broker_id = _safe_broker_id(self._broker_accounts.state.active_account_id)
+        if broker_id:
+            env["POSITIONRELAY_WORKLOAD_BROKER_ID"] = broker_id
+        else:
+            env.pop("POSITIONRELAY_WORKLOAD_BROKER_ID", None)
         return env
+
+    @staticmethod
+    def _publish_move_digest(
+        path: Path,
+        *,
+        unfavorite: bool,
+        on_workload_context: Callable[[str], None] | None,
+    ) -> None:
+        """Report the timing digest for a favorite file move when available."""
+        if on_workload_context is None:
+            return
+        try:
+            from mt5_db_report import canonical_sha256
+
+            digest = canonical_sha256(
+                {
+                    "setSha256": _sha256_file(path),
+                    "direction": "unfavorite" if unfavorite else "favorite",
+                }
+            )
+            on_workload_context(digest)
+        except Exception:
+            return
+
+    @staticmethod
+    def _publish_robustness_digest(
+        path: Path,
+        command: RobustnessCheckCommand,
+        on_workload_context: Callable[[str], None] | None,
+    ) -> None:
+        """Report the timing digest for a robustness check when available."""
+        if on_workload_context is None:
+            return
+        try:
+            from mt5_db_report import canonical_sha256
+
+            digest = canonical_sha256(
+                {
+                    "setSha256": _sha256_file(path),
+                    "symbol": command.symbol,
+                    "timeframe": command.timeframe,
+                    "fromDate": command.from_date,
+                    "toDate": command.to_date,
+                }
+            )
+            on_workload_context(digest)
+        except Exception:
+            return
 
 
 def build_host() -> HeartbeatHost:
     api = PositionRelayOptimizerApi.from_env()
     host_holder: dict[str, HeartbeatHost] = {}
 
-    def run_optimize(config: OptimizeConfig, run_id: str) -> None:
-        host_holder["host"].run_optimize(config, run_id)
+    def run_optimize(
+        config: OptimizeConfig, run_id: str, attempt_id: str | None = None
+    ) -> None:
+        host_holder["host"].run_optimize(config, run_id, attempt_id)
 
     def run_stop() -> None:
         host_holder["host"].run_stop()
@@ -418,17 +542,36 @@ def build_host() -> HeartbeatHost:
     def run_clean() -> None:
         host_holder["host"].run_clean()
 
-    def run_favorite(set_file: str, symbol: str, unfavorite: bool) -> None:
-        host_holder["host"].run_favorite(set_file, symbol, unfavorite)
+    def run_favorite(
+        set_file: str,
+        symbol: str,
+        unfavorite: bool,
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
+        host_holder["host"].run_favorite(
+            set_file, symbol, unfavorite, on_workload_context=on_workload_context
+        )
 
-    def run_robustness_check(command: RobustnessCheckCommand) -> None:
-        host_holder["host"].run_robustness_check(command)
+    def run_robustness_check(
+        command: RobustnessCheckCommand,
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
+        host_holder["host"].run_robustness_check(
+            command, on_workload_context=on_workload_context
+        )
 
-    def run_portfolio_build() -> None:
-        host_holder["host"].run_portfolio_build()
+    def run_portfolio_build(
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
+        host_holder["host"].run_portfolio_build(on_workload_context=on_workload_context)
 
-    def run_company_portfolio_build(company: str) -> None:
-        host_holder["host"].run_portfolio_build(company=company)
+    def run_company_portfolio_build(
+        company: str,
+        on_workload_context: Callable[[str], None] | None = None,
+    ) -> None:
+        host_holder["host"].run_portfolio_build(
+            company=company, on_workload_context=on_workload_context
+        )
 
     def run_sync_favorites() -> None:
         host_holder["host"].run_sync_favorites()

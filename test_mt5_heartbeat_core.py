@@ -212,6 +212,8 @@ def test_read_start_payload_rejects_invalid_account_settings() -> None:
 
 def test_process_start_command_launches_optimize_without_blocking() -> None:
     worker_store = MagicMock()
+    server_run_id = "00000000-0000-0000-0000-000000000099"
+    worker_store.start_run.return_value = server_run_id
     run_optimize = MagicMock()
     heartbeat = create_optimizer_heartbeat(
         worker_store=worker_store,
@@ -236,7 +238,37 @@ def test_process_start_command_launches_optimize_without_blocking() -> None:
     )
     heartbeat.await_active_run()
     run_optimize.assert_called_once()
+    assert run_optimize.call_args.args[1] == server_run_id
     worker_store.set_worker_idle.assert_called()
+
+
+def test_process_start_command_uses_server_returned_run_id() -> None:
+    """Server mint must win when it differs from the client provisional uuid."""
+    client_run_id = "00000000-0000-0000-0000-000000000001"
+    server_run_id = "00000000-0000-0000-0000-0000000000aa"
+    worker_store = MagicMock()
+    worker_store.start_run.return_value = server_run_id
+    run_optimize = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=run_optimize,
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        random_id=lambda: client_run_id,
+    )
+
+    heartbeat.process_command(
+        {
+            "id": "cmd-1",
+            "action": "start",
+            "payload": _start_payload(),
+        }
+    )
+    heartbeat.await_active_run()
+
+    assert worker_store.start_run.call_args.kwargs["run_id"] == client_run_id
+    assert run_optimize.call_args.args[1] == server_run_id
+    assert run_optimize.call_args.args[1] != client_run_id
 
 
 def test_process_stop_command_runs_stop_steps() -> None:
@@ -921,6 +953,7 @@ def test_start_publishes_optimizing_then_clears() -> None:
     from threading import Event
 
     worker_store = MagicMock()
+    worker_store.start_run.return_value = "00000000-0000-0000-0000-000000000001"
     started = Event()
     release = Event()
 

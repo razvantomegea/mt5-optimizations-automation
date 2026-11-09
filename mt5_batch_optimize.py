@@ -128,15 +128,56 @@ from mt5_set_files import (
 )
 
 try:
-    from mt5_db_report import NoopReporter, create_reporter
+    from mt5_db_report import (
+        JobWorkloadSpan,
+        NoopReporter,
+        build_job_workload_context,
+        create_reporter,
+        sha256_file,
+        workload_job_descriptor,
+    )
 except ImportError:  # pragma: no cover - reporting is optional
 
     class NoopReporter:
         def __getattr__(self, _name):
             return lambda *args, **kwargs: None
 
+    class JobWorkloadSpan:  # type: ignore[no-redef]
+        """Provide a no-op workload span when reporting is unavailable."""
+        def __init__(self, *_args, **_kwargs):
+            """Accept the same constructor arguments as the reporting span."""
+            return None
+
+        def begin(self) -> None:
+            """Accept a start event without sending telemetry."""
+            return None
+
+        def phase(self, _phase: str) -> None:
+            """Accept a phase update without sending telemetry."""
+            return None
+
+        def finish(self, _status: str) -> None:
+            """Accept a terminal status without sending telemetry."""
+            return None
+
+        def close(self) -> None:
+            """Accept span cleanup without sending telemetry."""
+            return None
+
     def create_reporter():
         return NoopReporter()
+
+    def build_job_workload_context(**_kwargs):
+        """Return no context when the reporting module is unavailable."""
+        return None
+
+    def sha256_file(_path):
+        """Return no file digest when the reporting module is unavailable."""
+        return None
+
+    def workload_job_descriptor(**_kwargs):
+        """Return no descriptor when the reporting module is unavailable."""
+        return None
 
 VALID_PERIODS = {
     "M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15", "M20", "M30",
@@ -2402,6 +2443,13 @@ def main() -> int:
         timeframes=[tf.upper() for tf in args.timeframes],
         resume=bool(args.resume),
     )
+    workload_context_by_index = _publish_batch_workload(
+        db_reporter,
+        jobs=jobs,
+        set_index=set_index,
+        args=args,
+        auto_validate=auto_validate,
+    )
 
     try:
         exit_code = _run_batch_jobs(
@@ -2419,6 +2467,7 @@ def main() -> int:
             batch_started=batch_started,
             best_dir_initialized=best_dir_initialized,
             db_reporter=db_reporter,
+            workload_context_by_index=workload_context_by_index,
         )
     except Exception as exc:
         db_reporter.run_failed(str(exc))
@@ -2429,6 +2478,62 @@ def main() -> int:
         db_reporter.close()
 
     return exit_code
+
+
+def _publish_batch_workload(
+    db_reporter: Any,
+    *,
+    jobs: list[Job],
+    set_index: dict[str, Path],
+    args: argparse.Namespace,
+    auto_validate: bool,
+) -> dict[int, str | None]:
+    """Publish the actual job list. Reporting failure leaves the batch unchanged."""
+    broker_id = os.environ.get("POSITIONRELAY_WORKLOAD_BROKER_ID", "").strip() or None
+    contexts: dict[int, str | None] = {}
+    descriptors: list[dict[str, Any]] = []
+    try:
+        for job in jobs:
+            set_path = set_index.get(job.param_file)
+            set_sha = sha256_file(set_path) if set_path is not None else None
+            context_key = build_job_workload_context(
+                broker_id=broker_id,
+                symbol=job.symbol,
+                timeframe=job.timeframe,
+                set_sha256=set_sha,
+                expert=str(args.expert),
+                from_date=str(args.from_date),
+                to_date=str(args.to_date),
+                model=str(args.model),
+                optimization=str(args.optimization),
+                currency=str(args.currency),
+                deposit=str(args.deposit),
+                drawdown_target=str(args.target_equity_dd),
+                auto_validation=auto_validate,
+                robustness_check=not bool(getattr(args, "no_robustness_check", False)),
+                delay_seconds=float(args.delay_seconds),
+            )
+            contexts[job.index] = context_key
+            descriptor = workload_job_descriptor(
+                index=job.index,
+                symbol=job.symbol,
+                timeframe=job.timeframe,
+                param_file=job.param_file,
+                context_key=context_key,
+            )
+            if descriptor is None:
+                print(
+                    "  WARNING: workload manifest skipped; a job descriptor is not reportable",
+                    file=sys.stderr,
+                )
+                return contexts
+            descriptors.append(descriptor)
+        publish = getattr(db_reporter, "publish_workload_manifest", None)
+        if callable(publish):
+            publish(descriptors)
+    except Exception as exc:  # noqa: BLE001 — manifest failure must not abort MT5
+        print(f"  WARNING: workload manifest failed: {exc}", file=sys.stderr)
+    return contexts
 
 
 def _run_batch_jobs(
@@ -2447,6 +2552,7 @@ def _run_batch_jobs(
     batch_started: float,
     best_dir_initialized: bool,
     db_reporter: Any | None,
+    workload_context_by_index: dict[int, str | None] | None = None,
 ) -> int:
     completed_count = 0
     stress_failures = 0
@@ -2454,16 +2560,200 @@ def _run_batch_jobs(
     best_initialized = best_dir_initialized
 
     for job in jobs:
-        report_xml = Path(job.report_path + ".xml")
-        report_htm = Path(job.report_path + ".htm")
-        report_forward_xml = Path(job.report_path + ".forward.xml")
-        report_forward_htm = Path(job.report_path + ".forward.htm")
-        if args.resume and optimization_reports_complete(
-            report_xml,
-            report_forward_xml,
-            forward_mode=args.forward_mode,
-        ):
-            job.status = "skipped_existing"
+        span = JobWorkloadSpan(
+            db_reporter,
+            job_index=job.index,
+            context_key=(workload_context_by_index or {}).get(job.index),
+            clock=time.monotonic,
+        )
+        workload_status = "failed"
+        robustness_infrastructure_failure = False
+        try:
+            span.begin()
+            report_xml = Path(job.report_path + ".xml")
+            report_htm = Path(job.report_path + ".htm")
+            report_forward_xml = Path(job.report_path + ".forward.xml")
+            report_forward_htm = Path(job.report_path + ".forward.htm")
+            if args.resume and optimization_reports_complete(
+                report_xml,
+                report_forward_xml,
+                forward_mode=args.forward_mode,
+            ):
+                job.status = "skipped_existing"
+                completed_count += 1
+                elapsed_batch = time.time() - batch_started
+                avg_job_sec = elapsed_batch / completed_count if completed_count else None
+                remaining_jobs = len(jobs) - completed_count
+                eta_sec = (avg_job_sec * remaining_jobs) if avg_job_sec is not None else None
+                pct = (completed_count / len(jobs)) * 100 if jobs else 0.0
+                progress = render_progress(completed_count, len(jobs))
+                with run_log_path.open("a", newline="", encoding="utf-8") as f:
+                    csv.DictWriter(f, fieldnames=list(asdict(job).keys())).writerow(asdict(job))
+                print(f"[{job.index}/{len(jobs)}] skip {job.symbol} {job.timeframe} {job.param_file} (existing report)")
+                print(f"    {progress} {pct:5.1f}% | completed {completed_count}/{len(jobs)} | avg/job {format_seconds(avg_job_sec)} | ETA {format_seconds(eta_sec)}")
+                db_reporter.job_completed(
+                    job_index=job.index,
+                    total_jobs=len(jobs),
+                    symbol=job.symbol,
+                    timeframe=job.timeframe,
+                    param_file=job.param_file,
+                    report_stem=job.report_stem,
+                    status=job.status,
+                )
+                workload_status = "skipped"
+                span.finish("skipped")
+                continue
+
+            deleted_partial = delete_incomplete_forward_reports(
+                job.report_path,
+                forward_mode=args.forward_mode,
+            )
+            if deleted_partial:
+                names = ", ".join(p.name for p in deleted_partial)
+                print(
+                    f"[{job.index}/{len(jobs)}] deleted incomplete report(s) "
+                    f"(missing .forward.xml): {names}"
+                )
+            if incomplete_forward_reports(job.report_path, forward_mode=args.forward_mode):
+                job.status = "incomplete_forward"
+                job.error = (
+                    "Incomplete forward report remains after cleanup; "
+                    "close locked files and re-run"
+                )
+                batch_failures += 1
+                with run_log_path.open("a", newline="", encoding="utf-8") as f:
+                    csv.DictWriter(f, fieldnames=list(asdict(job).keys())).writerow(asdict(job))
+                completed_count += 1
+                print(f"[{job.index}/{len(jobs)}] {job.status}: {job.error}")
+                db_reporter.job_completed(
+                    job_index=job.index,
+                    total_jobs=len(jobs),
+                    symbol=job.symbol,
+                    timeframe=job.timeframe,
+                    param_file=job.param_file,
+                    report_stem=job.report_stem,
+                    status=job.status,
+                    error=job.error or "",
+                )
+                span.phase("waiting")
+                time.sleep(args.delay_seconds)
+                span.finish("failed")
+                continue
+
+            ini_cfg = {
+                "Expert": args.expert,
+                "ExpertParameters": job.param_file,
+                "Symbol": job.symbol,
+                "Period": job.timeframe,
+                "Login": resolve_tester_login(args.login),
+                "Model": args.model,
+                "ExecutionMode": args.execution_mode,
+                "Optimization": args.optimization,
+                "OptimizationCriterion": args.criterion,
+                "FromDate": args.from_date,
+                "ToDate": args.to_date,
+                "ForwardMode": args.forward_mode,
+                "ForwardDate": args.forward_date,
+                "Report": os.path.relpath(job.report_path, data_dir).replace("/", "\\"),
+                "ReplaceReport": args.replace_report,
+                "ShutdownTerminal": args.shutdown_terminal,
+                "Deposit": args.deposit,
+                "Currency": args.currency,
+                "Leverage": args.leverage,
+                "UseLocal": args.use_local,
+                "UseRemote": args.use_remote,
+                "UseCloud": args.use_cloud,
+                "Visual": args.visual,
+                "Port": args.port,
+            }
+            ini_path = Path(job.ini_path)
+            elapsed_batch = time.time() - batch_started
+            avg_job_sec = (elapsed_batch / completed_count) if completed_count else None
+            remaining_jobs = len(jobs) - completed_count
+            eta_sec = (avg_job_sec * remaining_jobs) if avg_job_sec is not None else None
+            pct = (completed_count / len(jobs)) * 100 if jobs else 0.0
+            progress = render_progress(completed_count, len(jobs))
+            print(f"[{job.index}/{len(jobs)}] start {job.symbol} {job.timeframe} {job.param_file}")
+            print(f"    {progress} {pct:5.1f}% | completed {completed_count}/{len(jobs)} | avg/job {format_seconds(avg_job_sec)} | ETA {format_seconds(eta_sec)}")
+            db_reporter.job_started(
+                job_index=job.index,
+                total_jobs=len(jobs),
+                symbol=job.symbol,
+                timeframe=job.timeframe,
+                param_file=job.param_file,
+                report_stem=job.report_stem,
+            )
+            span.phase("optimizing")
+            if str(args.model) == "4":
+                ensure_ticks(
+                    terminal=terminal,
+                    install_dir=install_dir,
+                    data_dir=data_dir,
+                    portable=bool(args.portable),
+                    symbols=[job.symbol],
+                    from_date=args.from_date,
+                    to_date=args.to_date,
+                )
+            ensure_terminal_available()
+            started = time.time()
+            launch_ini_path = ini_path
+            try:
+                launch_ini_path = prepare_tester_ini(
+                    ini_path, ini_cfg, common=resolve_tester_common_auth()
+                )
+                cmd = [str(terminal)]
+                if args.portable:
+                    cmd.append("/portable")
+                cmd.append(f"/config:{launch_ini_path}")
+                proc = start_terminal(cmd, cwd=install_dir)
+                timeout = None if args.timeout_minutes <= 0 else args.timeout_minutes * 60.0
+                proc.wait(timeout=timeout)
+                job.exit_code = proc.returncode
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+                force_kill_terminal64()
+                job.exit_code = -9
+                job.status = "timeout"
+                job.error = f"Timed out after {args.timeout_minutes} minutes"
+            finally:
+                job.duration_sec = round(time.time() - started, 2)
+                # ShutdownTerminal=1 exits terminal64 but often leaves metatester64
+                # holding localhost:3000–3015; reap so the next job / pnpm can bind.
+                try:
+                    wait_for_terminal_exit(force_kill=True)
+                finally:
+                    cleanup_tester_ini(ini_path, launch_ini_path)
+
+            if job.status != "timeout":
+                report_exists = any(
+                    p.exists()
+                    for p in [report_xml, report_htm, report_forward_xml, report_forward_htm]
+                )
+                if incomplete_forward_reports(
+                    job.report_path,
+                    forward_mode=args.forward_mode,
+                ):
+                    job.status = "incomplete_forward"
+                    job.error = (
+                        "Back report present but .forward.xml missing; skipping validation"
+                    )
+                    batch_failures += 1
+                elif proc.returncode == 0 and report_exists:
+                    job.status = "done"
+                elif report_exists:
+                    job.status = "done_with_nonzero_exit"
+                    job.error = f"MT5 exit code {proc.returncode}"
+                else:
+                    job.status = "failed"
+                    job.error = f"No report generated; MT5 exit code {proc.returncode}"
+
+            with run_log_path.open("a", newline="", encoding="utf-8") as f:
+                csv.DictWriter(f, fieldnames=list(asdict(job).keys())).writerow(asdict(job))
+
             completed_count += 1
             elapsed_batch = time.time() - batch_started
             avg_job_sec = elapsed_batch / completed_count if completed_count else None
@@ -2471,42 +2761,8 @@ def _run_batch_jobs(
             eta_sec = (avg_job_sec * remaining_jobs) if avg_job_sec is not None else None
             pct = (completed_count / len(jobs)) * 100 if jobs else 0.0
             progress = render_progress(completed_count, len(jobs))
-            with run_log_path.open("a", newline="", encoding="utf-8") as f:
-                csv.DictWriter(f, fieldnames=list(asdict(job).keys())).writerow(asdict(job))
-            print(f"[{job.index}/{len(jobs)}] skip {job.symbol} {job.timeframe} {job.param_file} (existing report)")
-            print(f"    {progress} {pct:5.1f}% | completed {completed_count}/{len(jobs)} | avg/job {format_seconds(avg_job_sec)} | ETA {format_seconds(eta_sec)}")
-            db_reporter.job_completed(
-                job_index=job.index,
-                total_jobs=len(jobs),
-                symbol=job.symbol,
-                timeframe=job.timeframe,
-                param_file=job.param_file,
-                report_stem=job.report_stem,
-                status=job.status,
-            )
-            continue
-
-        deleted_partial = delete_incomplete_forward_reports(
-            job.report_path,
-            forward_mode=args.forward_mode,
-        )
-        if deleted_partial:
-            names = ", ".join(p.name for p in deleted_partial)
-            print(
-                f"[{job.index}/{len(jobs)}] deleted incomplete report(s) "
-                f"(missing .forward.xml): {names}"
-            )
-        if incomplete_forward_reports(job.report_path, forward_mode=args.forward_mode):
-            job.status = "incomplete_forward"
-            job.error = (
-                "Incomplete forward report remains after cleanup; "
-                "close locked files and re-run"
-            )
-            batch_failures += 1
-            with run_log_path.open("a", newline="", encoding="utf-8") as f:
-                csv.DictWriter(f, fieldnames=list(asdict(job).keys())).writerow(asdict(job))
-            completed_count += 1
-            print(f"[{job.index}/{len(jobs)}] {job.status}: {job.error}")
+            print(f"[{job.index}/{len(jobs)}] {job.status} in {job.duration_sec:.2f}s")
+            print(f"    {progress} {pct:5.1f}% | completed {completed_count}/{len(jobs)} | avg/job {format_seconds(avg_job_sec)} | remaining {remaining_jobs} | ETA {format_seconds(eta_sec)}")
             db_reporter.job_completed(
                 job_index=job.index,
                 total_jobs=len(jobs),
@@ -2517,212 +2773,95 @@ def _run_batch_jobs(
                 status=job.status,
                 error=job.error or "",
             )
-            time.sleep(args.delay_seconds)
-            continue
 
-        ini_cfg = {
-            "Expert": args.expert,
-            "ExpertParameters": job.param_file,
-            "Symbol": job.symbol,
-            "Period": job.timeframe,
-            "Login": resolve_tester_login(args.login),
-            "Model": args.model,
-            "ExecutionMode": args.execution_mode,
-            "Optimization": args.optimization,
-            "OptimizationCriterion": args.criterion,
-            "FromDate": args.from_date,
-            "ToDate": args.to_date,
-            "ForwardMode": args.forward_mode,
-            "ForwardDate": args.forward_date,
-            "Report": os.path.relpath(job.report_path, data_dir).replace("/", "\\"),
-            "ReplaceReport": args.replace_report,
-            "ShutdownTerminal": args.shutdown_terminal,
-            "Deposit": args.deposit,
-            "Currency": args.currency,
-            "Leverage": args.leverage,
-            "UseLocal": args.use_local,
-            "UseRemote": args.use_remote,
-            "UseCloud": args.use_cloud,
-            "Visual": args.visual,
-            "Port": args.port,
-        }
-        ini_path = Path(job.ini_path)
-        elapsed_batch = time.time() - batch_started
-        avg_job_sec = (elapsed_batch / completed_count) if completed_count else None
-        remaining_jobs = len(jobs) - completed_count
-        eta_sec = (avg_job_sec * remaining_jobs) if avg_job_sec is not None else None
-        pct = (completed_count / len(jobs)) * 100 if jobs else 0.0
-        progress = render_progress(completed_count, len(jobs))
-        print(f"[{job.index}/{len(jobs)}] start {job.symbol} {job.timeframe} {job.param_file}")
-        print(f"    {progress} {pct:5.1f}% | completed {completed_count}/{len(jobs)} | avg/job {format_seconds(avg_job_sec)} | ETA {format_seconds(eta_sec)}")
-        db_reporter.job_started(
-            job_index=job.index,
-            total_jobs=len(jobs),
-            symbol=job.symbol,
-            timeframe=job.timeframe,
-            param_file=job.param_file,
-            report_stem=job.report_stem,
-        )
-        if str(args.model) == "4":
-            ensure_ticks(
-                terminal=terminal,
-                install_dir=install_dir,
-                data_dir=data_dir,
-                portable=bool(args.portable),
-                symbols=[job.symbol],
-                from_date=args.from_date,
-                to_date=args.to_date,
-            )
-        ensure_terminal_available()
-        started = time.time()
-        launch_ini_path = ini_path
-        try:
-            launch_ini_path = prepare_tester_ini(
-                ini_path, ini_cfg, common=resolve_tester_common_auth()
-            )
-            cmd = [str(terminal)]
-            if args.portable:
-                cmd.append("/portable")
-            cmd.append(f"/config:{launch_ini_path}")
-            proc = start_terminal(cmd, cwd=install_dir)
-            timeout = None if args.timeout_minutes <= 0 else args.timeout_minutes * 60.0
-            proc.wait(timeout=timeout)
-            job.exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
-            force_kill_terminal64()
-            job.exit_code = -9
-            job.status = "timeout"
-            job.error = f"Timed out after {args.timeout_minutes} minutes"
-        finally:
-            job.duration_sec = round(time.time() - started, 2)
-            # ShutdownTerminal=1 exits terminal64 but often leaves metatester64
-            # holding localhost:3000–3015; reap so the next job / pnpm can bind.
-            try:
-                wait_for_terminal_exit(force_kill=True)
-            finally:
-                cleanup_tester_ini(ini_path, launch_ini_path)
-
-        if job.status != "timeout":
-            report_exists = any(
-                p.exists()
-                for p in [report_xml, report_htm, report_forward_xml, report_forward_htm]
-            )
-            if incomplete_forward_reports(
-                job.report_path,
-                forward_mode=args.forward_mode,
-            ):
-                job.status = "incomplete_forward"
-                job.error = (
-                    "Back report present but .forward.xml missing; skipping validation"
-                )
-                batch_failures += 1
-            elif proc.returncode == 0 and report_exists:
-                job.status = "done"
-            elif report_exists:
-                job.status = "done_with_nonzero_exit"
-                job.error = f"MT5 exit code {proc.returncode}"
-            else:
-                job.status = "failed"
-                job.error = f"No report generated; MT5 exit code {proc.returncode}"
-
-        with run_log_path.open("a", newline="", encoding="utf-8") as f:
-            csv.DictWriter(f, fieldnames=list(asdict(job).keys())).writerow(asdict(job))
-
-        completed_count += 1
-        elapsed_batch = time.time() - batch_started
-        avg_job_sec = elapsed_batch / completed_count if completed_count else None
-        remaining_jobs = len(jobs) - completed_count
-        eta_sec = (avg_job_sec * remaining_jobs) if avg_job_sec is not None else None
-        pct = (completed_count / len(jobs)) * 100 if jobs else 0.0
-        progress = render_progress(completed_count, len(jobs))
-        print(f"[{job.index}/{len(jobs)}] {job.status} in {job.duration_sec:.2f}s")
-        print(f"    {progress} {pct:5.1f}% | completed {completed_count}/{len(jobs)} | avg/job {format_seconds(avg_job_sec)} | remaining {remaining_jobs} | ETA {format_seconds(eta_sec)}")
-        db_reporter.job_completed(
-            job_index=job.index,
-            total_jobs=len(jobs),
-            symbol=job.symbol,
-            timeframe=job.timeframe,
-            param_file=job.param_file,
-            report_stem=job.report_stem,
-            status=job.status,
-            error=job.error or "",
-        )
-
-        if auto_validate and job.status in ("done", "done_with_nonzero_exit"):
-            try:
-                opt_xml = resolve_optimization_xml(job.report_path)
-            except FileNotFoundError as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 1
-            try:
-                rows = validate_job(_validate_job_config_from_args(
-                    args,
-                    terminal=terminal,
-                    install_dir=install_dir,
-                    data_dir=data_dir,
-                    work_dir=work_dir,
-                    set_dir=set_dir,
-                    set_index=set_index,
-                    xml_path=opt_xml,
-                    best_dir=best_dir,
-                    reset_best_dir=not best_initialized,
-                    append_summary=best_initialized,
-                    fallback_symbol=job.symbol,
-                    fallback_timeframe=job.timeframe,
-                    db_reporter=db_reporter,
-                ))
-            except FileNotFoundError as exc:
-                print(f"  Skipping validation: {exc}")
-                batch_failures += 1
-                time.sleep(args.delay_seconds)
-                continue
-            except Exception as exc:
-                print(f"ERROR: validation failed for {job.report_stem}: {exc}", file=sys.stderr)
-                return 1
-            survivors = sum(1 for r in rows if r.get("keep"))
-            print(f"Validated {job.report_stem}: selected={len(rows)} survivors={survivors}")
-            best_initialized = True
-            if survivors > 0 and not getattr(args, "no_robustness_check", False):
+            if auto_validate and job.status in ("done", "done_with_nonzero_exit"):
+                span.phase("validating")
                 try:
-                    from mt5_robustness_check import stress_auto_top_survivors
-
-                    timeout = (
-                        0.0
-                        if args.timeout_minutes <= 0
-                        else args.timeout_minutes * 60.0
-                    )
-                    stress_results = stress_auto_top_survivors(
-                        rows=rows,
-                        from_date=args.from_date,
-                        to_date=args.to_date,
-                        expert=args.expert,
-                        best_dir=best_dir,
-                        work_dir=work_dir,
+                    opt_xml = resolve_optimization_xml(job.report_path)
+                except FileNotFoundError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    span.finish("failed")
+                    return 1
+                try:
+                    rows = validate_job(_validate_job_config_from_args(
+                        args,
                         terminal=terminal,
                         install_dir=install_dir,
                         data_dir=data_dir,
-                        deposit=args.deposit,
-                        currency=args.currency,
-                        leverage=args.leverage,
-                        portable=args.portable,
-                        timeout_seconds=timeout,
+                        work_dir=work_dir,
+                        set_dir=set_dir,
+                        set_index=set_index,
+                        xml_path=opt_xml,
+                        best_dir=best_dir,
+                        reset_best_dir=not best_initialized,
+                        append_summary=best_initialized,
+                        fallback_symbol=job.symbol,
+                        fallback_timeframe=job.timeframe,
                         db_reporter=db_reporter,
-                    )
-                    stress_failures += sum(1 for gate in stress_results if not gate.passed)
-                except Exception as exc:  # noqa: BLE001
-                    print(
-                        f"ERROR: robustness check failed for {job.report_stem}: {exc}",
-                        file=sys.stderr,
-                    )
-                    # Survivors already validated — continue batch, fail at end.
-                    stress_failures += 1
+                    ))
+                except FileNotFoundError as exc:
+                    print(f"  Skipping validation: {exc}")
+                    batch_failures += 1
+                    span.phase("waiting")
+                    time.sleep(args.delay_seconds)
+                    span.finish("failed")
+                    continue
+                except Exception as exc:
+                    print(f"ERROR: validation failed for {job.report_stem}: {exc}", file=sys.stderr)
+                    span.finish("failed")
+                    return 1
+                survivors = sum(1 for r in rows if r.get("keep"))
+                print(f"Validated {job.report_stem}: selected={len(rows)} survivors={survivors}")
+                best_initialized = True
+                if survivors > 0 and not getattr(args, "no_robustness_check", False):
+                    try:
+                        span.phase("robustness_check")
+                        from mt5_robustness_check import stress_auto_top_survivors
 
-        time.sleep(args.delay_seconds)
+                        timeout = (
+                            0.0
+                            if args.timeout_minutes <= 0
+                            else args.timeout_minutes * 60.0
+                        )
+                        stress_results = stress_auto_top_survivors(
+                            rows=rows,
+                            from_date=args.from_date,
+                            to_date=args.to_date,
+                            expert=args.expert,
+                            best_dir=best_dir,
+                            work_dir=work_dir,
+                            terminal=terminal,
+                            install_dir=install_dir,
+                            data_dir=data_dir,
+                            deposit=args.deposit,
+                            currency=args.currency,
+                            leverage=args.leverage,
+                            portable=args.portable,
+                            timeout_seconds=timeout,
+                            db_reporter=db_reporter,
+                        )
+                        stress_failures += sum(1 for gate in stress_results if not gate.passed)
+                    except Exception as exc:  # noqa: BLE001
+                        print(
+                            f"ERROR: robustness check failed for {job.report_stem}: {exc}",
+                            file=sys.stderr,
+                        )
+                        # Survivors already validated — continue batch, fail at end.
+                        robustness_infrastructure_failure = True
+                        stress_failures += 1
+
+            if job.status in ("failed", "timeout", "incomplete_forward") or robustness_infrastructure_failure:
+                workload_status = "failed"
+            else:
+                workload_status = "succeeded"
+            span.phase("waiting")
+            time.sleep(args.delay_seconds)
+            span.finish(workload_status)
+        except Exception:
+            span.finish("failed")
+            raise
+        finally:
+            span.close()
 
     total_elapsed = time.time() - batch_started
     print(f"Finished {len(jobs)} jobs in {format_seconds(total_elapsed)}. Log: {run_log_path}")
