@@ -152,6 +152,16 @@ def test_force_kill_terminal64_kills_metatester_agents() -> None:
     assert images == ["terminal64.exe", "metatester64.exe"]
 
 
+def test_mt5_tester_images_running_lists_live_images() -> None:
+    from mt5_tester_runtime import mt5_tester_images_running
+
+    def fake_running(image_name: str) -> bool:
+        return image_name == "terminal64.exe"
+
+    with patch("mt5_tester_runtime._image_running", side_effect=fake_running):
+        assert mt5_tester_images_running() == ["terminal64.exe"]
+
+
 def test_reap_mt5_listeners_kills_metatester_pid_on_port_3000() -> None:
     from mt5_tester_runtime import reap_mt5_listeners_on_tester_ports
 

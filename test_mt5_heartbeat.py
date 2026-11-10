@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -244,3 +245,46 @@ def test_portfolio_build_rejects_missing_or_different_active_broker() -> None:
     manager.activate("default", skip_discovery=True)
     with pytest.raises(RuntimeError, match="does not match"):
         host.run_portfolio_build(company="Pepperstone")
+
+
+def test_run_stop_terminates_optimizer_child_before_mt5_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, _store = _host()
+    child = MagicMock()
+    child.poll.return_value = None
+    child.wait.return_value = 0
+    host._child_process = child  # noqa: SLF001
+    stop_managed = MagicMock()
+    monkeypatch.setattr(
+        "mt5_tester_runtime.stop_managed_terminal",
+        stop_managed,
+    )
+    with patch("mt5_heartbeat.subprocess.run", return_value=MagicMock(returncode=0)):
+        host.run_stop()
+    child.terminate.assert_called_once_with()
+    child.wait.assert_called()
+    assert host._child_process is None  # noqa: SLF001
+    stop_managed.assert_called_once_with()
+
+
+def test_run_stop_escalates_to_kill_when_child_ignores_terminate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, _store = _host()
+    child = MagicMock()
+    child.poll.return_value = None
+
+    def wait_side_effect(timeout: float | None = None) -> int:
+        if timeout == 10:
+            raise subprocess.TimeoutExpired(cmd="python", timeout=10)
+        return -9
+
+    child.wait.side_effect = wait_side_effect
+    host._child_process = child  # noqa: SLF001
+    monkeypatch.setattr("mt5_tester_runtime.stop_managed_terminal", MagicMock())
+    with patch("mt5_heartbeat.subprocess.run", return_value=MagicMock(returncode=0)):
+        host.run_stop()
+    child.terminate.assert_called_once_with()
+    child.kill.assert_called_once_with()
+    assert host._child_process is None  # noqa: SLF001

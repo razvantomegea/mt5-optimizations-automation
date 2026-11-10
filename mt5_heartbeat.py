@@ -90,6 +90,27 @@ class HeartbeatHost:
         self._child_process = process
         self._heartbeat.set_child_busy(process is not None)
 
+    def _terminate_optimizer_child(self) -> None:
+        """SIGTERM/SIGKILL the batch subprocess owned by this host.
+
+        Does not flip ``child_busy`` — Stop activity / runner ``finally`` own
+        busy→idle. Clears ``_child_process`` so a later Stop is a no-op.
+        """
+        child = self._child_process
+        if child is None:
+            return
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        self._child_process = None
+
     def _resolve_expert(self) -> str:
         expert = os.environ.get("MT5_EXPERT", "").strip()
         if not expert:
@@ -130,6 +151,10 @@ class HeartbeatHost:
     def run_stop(self) -> None:
         from mt5_tester_runtime import stop_managed_terminal
 
+        # Child owns start_terminal's Popen; stop_managed_terminal here is a
+        # no-op for optimize jobs. Terminate the batch first, then mt5_stop
+        # force-kills Wine images and wineserver.
+        self._terminate_optimizer_child()
         stop_managed_terminal()
         result = subprocess.run(
             [sys.executable, str(STOP_SCRIPT)],
@@ -459,8 +484,7 @@ class HeartbeatHost:
 
     def shutdown(self) -> None:
         self.shutting_down = True
-        if self._child_process is not None:
-            self._child_process.terminate()
+        self._terminate_optimizer_child()
         self._heartbeat.shutdown()
 
     def _optimizer_env(self, run_id: str, attempt_id: str | None = None) -> dict[str, str]:

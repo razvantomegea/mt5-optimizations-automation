@@ -752,11 +752,23 @@ def _wait_until_image_exits(image_name: str, *, timeout_seconds: float) -> None:
         time.sleep(_TERMINAL_EXIT_POLL_SEC)
 
 
+def mt5_tester_images_running() -> list[str]:
+    """Return canonical MT5 image names that still have live processes."""
+    running: list[str] = []
+    for image in (_TERMINAL_IMAGE, _TESTER_AGENT_IMAGE):
+        if _image_running(image):
+            running.append(image)
+    return running
+
+
 def force_kill_terminal64() -> None:
     """Force-kill terminal64 and leftover local tester agents.
 
     Local agents listen on 127.0.0.1:3000+. Stop/timeout recovery must free
     that port so the next tester launch (or ``pnpm dev``) can bind it.
+
+    Does not shut down ``wineserver`` — that belongs on the dashboard Stop
+    path only, so mid-batch job recovery can keep the Wine prefix warm.
     """
     # Terminal first so it cannot respawn agents; then leftover testers.
     _taskkill_image(_TERMINAL_IMAGE)
