@@ -2,7 +2,8 @@
 """Stop MT5 terminal64.exe, leftover metatester64.exe agents, and batch Python.
 
 Also frees localhost:3000–3015 held by orphan tester agents so the next
-Strategy Tester launch (or ``pnpm dev``) can bind them.
+Strategy Tester launch (or ``pnpm dev``) can bind them. On Linux, dashboard
+Stop then runs ``wineserver -k`` and verifies the tester images are gone.
 
 Windows uses ``taskkill`` / PowerShell. Linux (Wine sandbox) uses ``pkill`` /
 ``/proc`` via ``mt5_tester_runtime`` helpers.
