@@ -3,7 +3,8 @@
 #   docker build -f packages/position-relay-portfolio-optimizer/docker/Dockerfile \
 #     -t ghcr.io/razvantomegea/position-relay-portfolio-optimizer:latest .
 #
-# Requires amd64. Apple Silicon / ARM hosts are unsupported.
+# Requires amd64. Apple Silicon Docker is unsupported (nested x86_64
+# emulation of this Wine+MT5 worker is unreliable).
 # Does NOT bake EAs, SetFiles, or Favorites — subscribers mount their own.
 # docker/check-image.sh enforces that on every published build.
 FROM debian:bookworm-slim
