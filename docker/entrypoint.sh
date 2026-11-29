@@ -395,7 +395,19 @@ warn_missing_expert() {
   fi
 }
 
+warn_small_shm() {
+  # POSIX df (-P) keeps the KB size in column 2 even when the mount path is long.
+  local shm_kb
+  shm_kb="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $2}')" || true
+  if [[ ! "${shm_kb}" =~ ^[0-9]+$ ]]; then
+    log "WARNING: could not read /dev/shm size; expected --shm-size=2g on docker run"
+  elif [[ "${shm_kb}" -lt 524288 ]]; then
+    log "WARNING: /dev/shm is ${shm_kb} KB (Docker default is 64 MB). Recreate with --shm-size=2g"
+  fi
+}
+
 start_xvfb
+warn_small_shm
 ensure_portable_tree
 sync_broker_servers
 broker_login

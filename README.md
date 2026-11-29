@@ -10,6 +10,14 @@ This README is the **maintainer guide**: how the image is built, published, upda
 - **Container:** one running copy of an image, named `positionrelay-optimizer`. Its environment variables and mounts are fixed when it is created with `docker run`. `docker restart` keeps the same image and the same variables. Using a new image or an edited env file means `docker rm -f` and `docker run` again.
 - **Mount:** a folder made visible inside the container. A **bind mount** maps a host folder, for example `C:\PositionRelay\optimizer\Experts` to `/data/Experts`. A **named volume** (`positionrelay-mt5` at `/data`) is storage that Docker manages; it holds the MT5 install, tick history and tester cache, and survives `docker rm`.
 - **Env file:** `--env-file optimizer.env` copies the variables into the container when it is created. Editing the file later changes nothing until the container is recreated.
+- **Runtime flags (setup panel + `pnpm optimizer:recreate`):** `--hostname positionrelay-optimizer` keeps a stable machine identity across recreate; `--shm-size=2g` raises Docker’s default 64 MB `/dev/shm` so Wine/Xvfb and the RAM-backed tester auth inis have headroom (a tmpfs ceiling, not pre-allocated RAM). The entrypoint warns (and still starts) if `/dev/shm` is below 512 MB. Do **not** publish tester ports (`-p 3000-3015`); local agents stay on loopback inside the container.
+
+### Optional operator-only flags
+
+Not in the subscriber snippet. Add them yourself when needed:
+
+- `--mac-address 02:42:ac:11:00:02` — only if a broker or tool is proven to key off the NIC. Market EAs remain unsupported (Wine prefix is not on the volume).
+- `--cpuset-cpus=…` — pin the optimizer away from a live MT5 terminal on the same Linux host, or run them on separate machines. Pick cores that match the host; there is no universal list.
 
 Deleting a container never deletes the image, the named volume or the host folder.
 

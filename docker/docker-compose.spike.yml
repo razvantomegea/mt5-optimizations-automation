@@ -10,6 +10,8 @@ services:
       context: ../../..
       dockerfile: packages/position-relay-portfolio-optimizer/docker/Dockerfile
     image: ghcr.io/razvantomegea/position-relay-portfolio-optimizer:latest
+    hostname: positionrelay-optimizer
+    shm_size: "2gb"
     environment:
       POSITIONRELAY_USER_ID: ${POSITIONRELAY_USER_ID:?set Ultimate user id}
       POSITIONRELAY_API_BASE_URL: ${POSITIONRELAY_API_BASE_URL:-https://positionrelay.com}
