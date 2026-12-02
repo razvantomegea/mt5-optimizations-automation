@@ -67,8 +67,8 @@ _INCLUDE_RE = re.compile(r"^#include <(\w+)\.mqh>$", re.MULTILINE)
 # magic on each context switch. A missing entry here is a portfolio isolation bug.
 _SCALARS = {
     "int": [
-        "gGroupIdCounter", "rsiHandle", "maHandle", "adxHandle", "atrHandle",
-        "currentDigits",
+        "gGroupIdCounter", "rsiHandle", "htfRsiHandle", "maHandle", "adxHandle",
+        "atrHandle", "currentDigits",
     ],
     "double": [
         "currentHigh", "currentLow", "currentClose", "currentOpen",
@@ -76,13 +76,13 @@ _SCALARS = {
         "lastLongSignalTp", "lastShortSignalTp", "gPeakEquity", "gPeakBalance",
     ],
     "datetime": ["lastBarTime", "lastLongSignalBar", "lastShortSignalBar"],
-    "bool": ["useTimeframe", "gTradingHalted"],
+    "bool": ["useTimeframe", "useHtfRsi", "gTradingHalted"],
     "ISwing": ["swing"],
     "ENUM_TIMEFRAMES": ["TIMEFRAME"],
 }
 _ARRAYS = {
     "TradeGroup": ["longGroups", "shortGroups"],
-    "double": ["rsi", "ma", "adx", "plus_di", "minus_di", "atr"],
+    "double": ["rsi", "htfRsi", "ma", "adx", "plus_di", "minus_di", "atr"],
 }
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9._#-]{1,64}$")
 _TIMEFRAMES = {"M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"}
@@ -297,9 +297,10 @@ def generate_portfolio_ea(
             )
     save_lines.append("  }")
     load_lines += [
-        "   ArraySetAsSeries(rsi, true); ArraySetAsSeries(ma, true);",
-        "   ArraySetAsSeries(adx, true); ArraySetAsSeries(plus_di, true);",
-        "   ArraySetAsSeries(minus_di, true); ArraySetAsSeries(atr, true);",
+        "   ArraySetAsSeries(rsi, true); ArraySetAsSeries(htfRsi, true);",
+        "   ArraySetAsSeries(ma, true); ArraySetAsSeries(adx, true);",
+        "   ArraySetAsSeries(plus_di, true); ArraySetAsSeries(minus_di, true);",
+        "   ArraySetAsSeries(atr, true);",
         "   trade.SetExpertMagicNumber((ulong)EXPERT_MAGIC);", "  }",
     ]
 
@@ -494,14 +495,17 @@ def generate_portfolio_ea(
         "   for(int i = 0; i < PORTFOLIO_STRATEGY_COUNT; i++)",
         "     {",
         "      ArrayResize(longGroups, 0); ArrayResize(shortGroups, 0);",
-        "      ArrayResize(rsi, 0); ArrayResize(ma, 0); ArrayResize(adx, 0);",
-        "      ArrayResize(plus_di, 0); ArrayResize(minus_di, 0); ArrayResize(atr, 0);",
-        "      rsiHandle = INVALID_HANDLE; maHandle = INVALID_HANDLE;",
-        "      adxHandle = INVALID_HANDLE; atrHandle = INVALID_HANDLE;",
+        "      ArrayResize(rsi, 0); ArrayResize(htfRsi, 0); ArrayResize(ma, 0);",
+        "      ArrayResize(adx, 0); ArrayResize(plus_di, 0);",
+        "      ArrayResize(minus_di, 0); ArrayResize(atr, 0);",
+        "      rsiHandle = INVALID_HANDLE; htfRsiHandle = INVALID_HANDLE;",
+        "      maHandle = INVALID_HANDLE; adxHandle = INVALID_HANDLE;",
+        "      atrHandle = INVALID_HANDLE;",
         "      gGroupIdCounter = 0; lastBarTime = 0;",
         "      lastLongSignalBar = 0; lastShortSignalBar = 0;",
         "      lastLongSignalTp = 0; lastShortSignalTp = 0;",
-        "      swing.calculatedAt = 0; cachedMinTP = 0; useTimeframe = false;",
+        "      swing.calculatedAt = 0; cachedMinTP = 0;",
+        "      useTimeframe = false; useHtfRsi = false;",
         "      ApplyPortfolioConfig(i);",
         *(
             [
