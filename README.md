@@ -80,6 +80,8 @@ Available tags are listed on the GitHub Packages page. Do not roll back to the p
 
 ## Build and test locally
 
+From the monorepo root, `pnpm optimizer:local:dev` starts the local Next.js API on port 4000, waits for it to listen, then recreates the local optimizer container. It defaults to `/mnt/c/Users/razva/PositionRelay/optimizer` in WSL (or `C:\Users\razva\PositionRelay\optimizer` on Windows); set `POSITIONRELAY_OPTIMIZER_DIR` to override the host folder. The API remains running until Ctrl+C; the optimizer container stays running after the command exits.
+
 ```powershell
 cd packages/position-relay-portfolio-optimizer
 python -m pip install -r requirements-dev.txt
