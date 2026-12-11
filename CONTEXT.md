@@ -62,6 +62,7 @@ _Avoid_: treating Soft Pass as Passed/Survivor; soft-passing Sharpe/DD/risk-scal
 
 A separate, complete optimization run on Every tick based on real ticks that freezes a **Survivor**'s winning parameters and permutates only `SKIP_TRADE_DAY` and `SKIP_MONTH` (60 **Skip Combinations**). Invoked by its own CLI/workflow step **after** `Best/` Survivors already exist. Stress-only — does not choose live skip values. Not Monte Carlo.
 _Avoid_: Monte Carlo; baking skip into the winning set; folding this into `mt5_batch_optimize` validate-before-keep
+_Wire/UI name_: the Start payload flag is `robustnessCheck` (`true` = run the check, default `true` when omitted); the command, worker activity code and CLI use `robustness_check`; the UI says "Robustness check". It replaced the earlier `skip_robustness` / `skipRobustness` naming by a hard cutover (same polarity); calendar-skip terms (**Skip Combination**, `SKIP_*` inputs) were not renamed.
 
 ### Skip Combination
 
