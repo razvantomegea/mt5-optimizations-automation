@@ -10,7 +10,7 @@ from mt5_heartbeat_core import (
     build_optimize_argv,
     create_optimizer_heartbeat,
     read_favorite_payload,
-    read_skip_robustness_payload,
+    read_robustness_check_payload,
     read_start_payload,
     scaled_max_equity_drawdown_percent,
 )
@@ -44,7 +44,7 @@ def test_build_optimize_argv_includes_resume_flag() -> None:
     assert argv[-1] == "--resume"
 
 
-def test_build_optimize_argv_includes_no_skip_robustness() -> None:
+def test_build_optimize_argv_includes_no_robustness_check() -> None:
     config = OptimizeConfig(
         from_date="2016.07.02",
         to_date="2026.07.02",
@@ -53,17 +53,17 @@ def test_build_optimize_argv_includes_no_skip_robustness() -> None:
         strategies=["Classic"],
         optimization_mode="2",
         resume=False,
-        skip_robustness=False,
+        robustness_check=False,
     )
     argv = build_optimize_argv(
         config,
         script_path="mt5_batch_optimize.py",
         expert="MyEA.ex5",
     )
-    assert "--no-skip-robustness" in argv
+    assert "--no-robustness-check" in argv
 
 
-def test_build_optimize_argv_omits_no_skip_robustness_by_default() -> None:
+def test_build_optimize_argv_omits_no_robustness_check_by_default() -> None:
     config = OptimizeConfig(
         from_date="2016.07.02",
         to_date="2026.07.02",
@@ -78,11 +78,11 @@ def test_build_optimize_argv_omits_no_skip_robustness_by_default() -> None:
         script_path="mt5_batch_optimize.py",
         expert="MyEA.ex5",
     )
-    assert "--no-skip-robustness" not in argv
-    assert config.skip_robustness is True
+    assert "--no-robustness-check" not in argv
+    assert config.robustness_check is True
 
 
-def test_build_optimize_argv_resume_and_no_skip_robustness() -> None:
+def test_build_optimize_argv_resume_and_no_robustness_check() -> None:
     config = OptimizeConfig(
         from_date="2016.07.02",
         to_date="2026.07.02",
@@ -91,7 +91,7 @@ def test_build_optimize_argv_resume_and_no_skip_robustness() -> None:
         strategies=["Classic"],
         optimization_mode="1",
         resume=True,
-        skip_robustness=False,
+        robustness_check=False,
     )
     argv = build_optimize_argv(
         config,
@@ -99,7 +99,7 @@ def test_build_optimize_argv_resume_and_no_skip_robustness() -> None:
         expert="MyEA.ex5",
     )
     assert "--resume" in argv
-    assert "--no-skip-robustness" in argv
+    assert "--no-robustness-check" in argv
 
 
 def test_scaled_max_equity_drawdown_percent() -> None:
@@ -142,24 +142,24 @@ def test_read_start_payload_normalizes_strategies() -> None:
         },
     )
     assert config.strategies == ["Classic"]
-    assert config.skip_robustness is True
+    assert config.robustness_check is True
 
 
-def test_read_start_payload_skip_robustness_false() -> None:
+def test_read_start_payload_robustness_check_false() -> None:
     config = read_start_payload(
         action="start",
-        payload={**_start_payload(), "skipRobustness": False},
+        payload={**_start_payload(), "robustnessCheck": False},
     )
-    assert config.skip_robustness is False
+    assert config.robustness_check is False
 
 
-def test_read_start_payload_rejects_non_bool_skip_robustness() -> None:
+def test_read_start_payload_rejects_non_bool_robustness_check() -> None:
     import pytest
 
-    with pytest.raises(ValueError, match="skipRobustness"):
+    with pytest.raises(ValueError, match="robustnessCheck"):
         read_start_payload(
             action="start",
-            payload={**_start_payload(), "skipRobustness": "false"},
+            payload={**_start_payload(), "robustnessCheck": "false"},
         )
 
 
@@ -212,6 +212,8 @@ def test_read_start_payload_rejects_invalid_account_settings() -> None:
 
 def test_process_start_command_launches_optimize_without_blocking() -> None:
     worker_store = MagicMock()
+    server_run_id = "00000000-0000-0000-0000-000000000099"
+    worker_store.start_run.return_value = server_run_id
     run_optimize = MagicMock()
     heartbeat = create_optimizer_heartbeat(
         worker_store=worker_store,
@@ -236,7 +238,37 @@ def test_process_start_command_launches_optimize_without_blocking() -> None:
     )
     heartbeat.await_active_run()
     run_optimize.assert_called_once()
+    assert run_optimize.call_args.args[1] == server_run_id
     worker_store.set_worker_idle.assert_called()
+
+
+def test_process_start_command_uses_server_returned_run_id() -> None:
+    """Server mint must win when it differs from the client provisional uuid."""
+    client_run_id = "00000000-0000-0000-0000-000000000001"
+    server_run_id = "00000000-0000-0000-0000-0000000000aa"
+    worker_store = MagicMock()
+    worker_store.start_run.return_value = server_run_id
+    run_optimize = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=run_optimize,
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        random_id=lambda: client_run_id,
+    )
+
+    heartbeat.process_command(
+        {
+            "id": "cmd-1",
+            "action": "start",
+            "payload": _start_payload(),
+        }
+    )
+    heartbeat.await_active_run()
+
+    assert worker_store.start_run.call_args.kwargs["run_id"] == client_run_id
+    assert run_optimize.call_args.args[1] == server_run_id
+    assert run_optimize.call_args.args[1] != client_run_id
 
 
 def test_process_stop_command_runs_stop_steps() -> None:
@@ -253,6 +285,8 @@ def test_process_stop_command_runs_stop_steps() -> None:
 
     run_stop.assert_called_once()
     worker_store.mark_running_runs_stopped.assert_called_once()
+    worker_store.fail_interrupted_commands_on_stop.assert_called_once()
+    worker_store.set_worker_idle.assert_called_once()
     worker_store.mark_command_done.assert_called_with(
         command_id="cmd-stop",
         status="done",
@@ -422,6 +456,70 @@ def test_process_rebuild_portfolio_marks_failed_when_sync_fails() -> None:
     )
 
 
+def test_switch_broker_syncs_and_builds_only_active_company() -> None:
+    worker_store = MagicMock()
+    order: list[str] = []
+    broker_state = {
+        "activeAccountId": "tradeslide",
+        "accounts": [
+            {"id": "pepperstone", "company": "Pepperstone EU Limited"},
+            {"id": "tradeslide", "company": "Tradeslide Trading Tech Limited"},
+        ],
+    }
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_switch_broker=lambda account_id: (
+            order.append(f"switch:{account_id}") or broker_state
+        ),
+        run_sync_favorites=lambda: order.append("sync"),
+        run_company_portfolio_build=lambda company: order.append(f"build:{company}"),
+    )
+
+    heartbeat.process_command(
+        {"id": "cmd-switch", "action": "switch_broker", "payload": {"accountId": "tradeslide"}}
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    assert order == [
+        "switch:tradeslide",
+        "sync",
+        "build:Tradeslide Trading Tech Limited",
+    ]
+    worker_store.mark_command_done.assert_called_once_with(
+        command_id="cmd-switch", status="done"
+    )
+
+
+def test_switch_broker_reports_portfolio_refresh_failure() -> None:
+    worker_store = MagicMock()
+    build = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_switch_broker=lambda _account_id: {
+            "activeAccountId": "pepperstone",
+            "accounts": [{"id": "pepperstone", "company": "Pepperstone EU Limited"}],
+        },
+        run_sync_favorites=MagicMock(side_effect=RuntimeError("reports unavailable")),
+        run_company_portfolio_build=build,
+    )
+
+    heartbeat.process_command(
+        {"id": "cmd-switch", "action": "switch_broker", "payload": {"accountId": "pepperstone"}}
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    build.assert_not_called()
+    worker_store.mark_command_done.assert_called_once_with(
+        command_id="cmd-switch", status="failed", error="reports unavailable"
+    )
+
+
 def test_poll_coalesces_adjacent_favorite_changes_into_one_build() -> None:
     from threading import Event
 
@@ -460,12 +558,12 @@ def test_poll_coalesces_adjacent_favorite_changes_into_one_build() -> None:
     worker_store.mark_command_done.assert_any_call(command_id="remove", status="done")
 
 
-def test_read_favorite_payload_normalizes_symbol_before_validate() -> None:
+def test_read_favorite_payload_preserves_exact_symbol_case() -> None:
     set_file, symbol = read_favorite_payload(
-        {"setFile": "foo.set", "symbol": "eurusd"},
+        {"setFile": "foo.set", "symbol": "EURUSD.a"},
     )
     assert set_file == "foo.set"
-    assert symbol == "EURUSD"
+    assert symbol == "EURUSD.a"
 
 
 def test_read_favorite_payload_rejects_path_like_set_file() -> None:
@@ -495,6 +593,18 @@ def test_resolve_run_id_reuses_payload_on_resume() -> None:
         )
         == "00000000-0000-0000-0000-000000000001"
     )
+
+
+def test_resolve_run_id_requires_run_id_on_resume() -> None:
+    try:
+        _resolve_run_id(
+            action="resume",
+            payload={},
+            random_id=lambda: "00000000-0000-0000-0000-000000000001",
+        )
+        raise AssertionError("expected ValueError")
+    except ValueError as error:
+        assert "runId" in str(error)
 
 
 def test_poll_commands_allows_stop_while_portfolio_busy() -> None:
@@ -532,6 +642,7 @@ def test_poll_commands_allows_stop_while_portfolio_busy() -> None:
 
     heartbeat.poll_commands()
     run_stop.assert_called_once()
+    worker_store.fail_interrupted_commands_on_stop.assert_called_once()
     worker_store.mark_command_done.assert_any_call(
         command_id="cmd-stop", status="done"
     )
@@ -618,27 +729,27 @@ def _skip_payload() -> dict:
     }
 
 
-def test_read_skip_robustness_payload_rejects_negative_baseline() -> None:
+def test_read_robustness_check_payload_rejects_negative_baseline() -> None:
     import pytest
 
     with pytest.raises(ValueError, match="baselineDd"):
-        read_skip_robustness_payload({**_skip_payload(), "baselineDd": -1.5})
+        read_robustness_check_payload({**_skip_payload(), "baselineDd": -1.5})
 
 
-def test_read_skip_robustness_payload_accepts_zero_baseline() -> None:
-    parsed = read_skip_robustness_payload({**_skip_payload(), "baselineDd": 0})
+def test_read_robustness_check_payload_accepts_zero_baseline() -> None:
+    parsed = read_robustness_check_payload({**_skip_payload(), "baselineDd": 0})
     assert parsed.baseline_dd == 0.0
 
 
-def test_read_skip_robustness_payload_accepts_positive_baseline() -> None:
-    parsed = read_skip_robustness_payload(_skip_payload())
+def test_read_robustness_check_payload_accepts_positive_baseline() -> None:
+    parsed = read_robustness_check_payload(_skip_payload())
     assert parsed.baseline_dd == 11.4
     assert parsed.deposit is None
     assert parsed.currency is None
 
 
-def test_read_skip_robustness_payload_inherits_account_settings() -> None:
-    parsed = read_skip_robustness_payload(
+def test_read_robustness_check_payload_inherits_account_settings() -> None:
+    parsed = read_robustness_check_payload(
         {**_skip_payload(), "deposit": "25000", "currency": "eur"}
     )
     assert parsed.deposit == "25000"
@@ -646,18 +757,18 @@ def test_read_skip_robustness_payload_inherits_account_settings() -> None:
     assert parsed.scaled_risk == 2.0
 
 
-def test_read_skip_robustness_payload_rejects_non_positive_scaled_risk() -> None:
+def test_read_robustness_check_payload_rejects_non_positive_scaled_risk() -> None:
     import pytest
 
     with pytest.raises(ValueError, match="scaledRisk"):
-        read_skip_robustness_payload({**_skip_payload(), "scaledRisk": 0})
+        read_robustness_check_payload({**_skip_payload(), "scaledRisk": 0})
     with pytest.raises(ValueError, match="scaledRisk"):
-        read_skip_robustness_payload({**_skip_payload(), "scaledRisk": -1})
+        read_robustness_check_payload({**_skip_payload(), "scaledRisk": -1})
     with pytest.raises(ValueError, match="scaledRisk"):
-        read_skip_robustness_payload({**_skip_payload(), "scaledRisk": True})
+        read_robustness_check_payload({**_skip_payload(), "scaledRisk": True})
 
 
-def test_process_skip_robustness_launches_without_blocking() -> None:
+def test_process_robustness_check_launches_without_blocking() -> None:
     import threading
 
     worker_store = MagicMock()
@@ -676,13 +787,13 @@ def test_process_skip_robustness_launches_without_blocking() -> None:
         run_clean=MagicMock(),
         run_favorite=MagicMock(),
         run_portfolio_build=run_portfolio,
-        run_skip_robustness=run_skip,
+        run_robustness_check=run_skip,
     )
 
     heartbeat.process_command(
         {
             "id": "cmd-skip",
-            "action": "skip_robustness",
+            "action": "robustness_check",
             "payload": _skip_payload(),
         }
     )
@@ -698,7 +809,7 @@ def test_process_skip_robustness_launches_without_blocking() -> None:
     )
 
 
-def test_process_skip_robustness_marks_failed_on_error() -> None:
+def test_process_robustness_check_marks_failed_on_error() -> None:
     worker_store = MagicMock()
     run_skip = MagicMock(side_effect=RuntimeError("stress boom"))
     heartbeat = create_optimizer_heartbeat(
@@ -707,13 +818,13 @@ def test_process_skip_robustness_marks_failed_on_error() -> None:
         run_stop=MagicMock(),
         run_clean=MagicMock(),
         run_favorite=MagicMock(),
-        run_skip_robustness=run_skip,
+        run_robustness_check=run_skip,
     )
 
     heartbeat.process_command(
         {
             "id": "cmd-skip-fail",
-            "action": "skip_robustness",
+            "action": "robustness_check",
             "payload": _skip_payload(),
         }
     )
@@ -723,3 +834,174 @@ def test_process_skip_robustness_marks_failed_on_error() -> None:
         status="failed",
         error="stress boom",
     )
+
+
+def _activity_calls(worker_store: MagicMock) -> list[str | None]:
+    return [
+        call.kwargs.get("activity")
+        for call in worker_store.touch_heartbeat.call_args_list
+        if "activity" in call.kwargs
+    ]
+
+
+def test_rebuild_publishes_sync_then_build_then_idle() -> None:
+    worker_store = MagicMock()
+    stages: list[str | None] = []
+
+    def run_sync() -> None:
+        stages.append(heartbeat._portfolio_activity)
+
+    def run_build() -> None:
+        stages.append(heartbeat._portfolio_activity)
+
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_portfolio_build=run_build,
+        run_sync_favorites=run_sync,
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-rebuild",
+            "action": "rebuild_portfolio",
+            "payload": {"source": "dashboard"},
+        }
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    assert stages == ["syncing_favorites", "building_portfolio"]
+    assert heartbeat._portfolio_activity is None
+    assert heartbeat._portfolio_busy is False
+    assert _activity_calls(worker_store)[-1] is None
+    idle_call = worker_store.touch_heartbeat.call_args_list[-1]
+    assert idle_call.kwargs["busy"] is False
+
+
+def test_rebuild_clears_activity_when_sync_fails() -> None:
+    worker_store = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_portfolio_build=MagicMock(),
+        run_sync_favorites=MagicMock(side_effect=RuntimeError("sync failed")),
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-rebuild",
+            "action": "rebuild_portfolio",
+            "payload": {"source": "dashboard"},
+        }
+    )
+    heartbeat.await_active_run(timeout=2)
+
+    assert heartbeat._portfolio_activity is None
+    assert heartbeat._portfolio_busy is False
+    assert _activity_calls(worker_store)[-1] is None
+
+
+def test_stop_activity_outranks_portfolio_while_stopping() -> None:
+    from threading import Event
+
+    worker_store = MagicMock()
+    building = Event()
+    release = Event()
+    seen_while_stopping: list[str | None] = []
+
+    def run_portfolio_build() -> None:
+        building.set()
+        assert release.wait(2)
+
+    def run_stop() -> None:
+        seen_while_stopping.append(heartbeat._command_activity)
+        # Priority: command activity wins over portfolio stage.
+        heartbeat.touch_heartbeat()
+        seen_while_stopping.append(
+            worker_store.touch_heartbeat.call_args.kwargs.get("activity")
+        )
+
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=run_stop,
+        run_clean=MagicMock(),
+        run_favorite=MagicMock(),
+        run_portfolio_build=run_portfolio_build,
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-fav",
+            "action": "favorite",
+            "payload": {"setFile": "foo.set", "symbol": "EURUSD"},
+        }
+    )
+    assert building.wait(2)
+    assert heartbeat._portfolio_activity == "building_portfolio"
+
+    heartbeat.process_command({"id": "cmd-stop", "action": "stop"})
+    assert seen_while_stopping == ["stopping", "stopping"]
+    assert heartbeat._command_activity is None
+
+    release.set()
+    heartbeat.await_active_run(timeout=2)
+
+
+def test_start_publishes_optimizing_then_clears() -> None:
+    from threading import Event
+
+    worker_store = MagicMock()
+    worker_store.start_run.return_value = "00000000-0000-0000-0000-000000000001"
+    started = Event()
+    release = Event()
+
+    def run_optimize(_config: object, _run_id: str) -> None:
+        started.set()
+        assert release.wait(2)
+
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=run_optimize,
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        random_id=lambda: "00000000-0000-0000-0000-000000000001",
+    )
+    heartbeat.process_command(
+        {"id": "cmd-1", "action": "start", "payload": _start_payload()}
+    )
+    assert started.wait(2)
+    assert heartbeat._child_activity == "optimizing"
+    assert any(
+        call.kwargs.get("activity") == "optimizing"
+        for call in worker_store.touch_heartbeat.call_args_list
+    )
+    release.set()
+    heartbeat.await_active_run(timeout=2)
+    assert heartbeat._child_activity is None
+    assert heartbeat._child_busy is False
+
+
+def test_favorite_move_failure_clears_command_activity() -> None:
+    worker_store = MagicMock()
+    heartbeat = create_optimizer_heartbeat(
+        worker_store=worker_store,
+        run_optimize=MagicMock(),
+        run_stop=MagicMock(),
+        run_clean=MagicMock(),
+        run_favorite=MagicMock(side_effect=RuntimeError("Set file not found")),
+    )
+    heartbeat.process_command(
+        {
+            "id": "cmd-favorite",
+            "action": "favorite",
+            "payload": {"setFile": "missing.set", "symbol": "EURUSD"},
+        }
+    )
+    assert heartbeat._command_activity is None
+    assert any(
+        call.kwargs.get("activity") == "moving_favorites"
+        for call in worker_store.touch_heartbeat.call_args_list
+    )
+    assert _activity_calls(worker_store)[-1] is None

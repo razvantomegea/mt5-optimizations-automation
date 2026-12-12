@@ -42,7 +42,7 @@ def test_evaluate_probe_export_requires_trades_and_floating_drawdown() -> None:
 
 def test_compare_solo_report_parity_reads_checked_in_eurusd() -> None:
     report = (
-        Path(__file__).resolve().parents[2]
+        Path(__file__).resolve().parents[3]
         / "EAs"
         / "Favorites"
         / "reports"
@@ -51,7 +51,7 @@ def test_compare_solo_report_parity_reads_checked_in_eurusd() -> None:
     )
     if not report.is_file():
         report = (
-            Path(__file__).resolve().parent
+            Path(__file__).resolve().parents[1]
             / "reports"
             / "Favorites"
             / "reports"

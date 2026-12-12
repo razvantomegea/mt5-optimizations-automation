@@ -1,4 +1,4 @@
-"""Compile, run, and verify one shared-account TrendReversal portfolio backtest."""
+"""Compile, run, and verify one shared-account portfolio EA backtest."""
 
 from __future__ import annotations
 
@@ -233,7 +233,9 @@ def run_combined_portfolio(manifest: PortfolioManifest) -> CombinedPortfolioResu
 
     terminal = resolve_terminal()
     assert terminal is not None
-    portable = os.environ.get("MT5_PORTABLE", "").strip().lower() in {"1", "true", "yes"}
+    from mt5_paths import mt5_portable_from_env
+
+    portable = mt5_portable_from_env()
     data_dir = resolve_mt5_data_dir(
         terminal=terminal,
         portable=portable,
@@ -298,17 +300,27 @@ def run_combined_portfolio(manifest: PortfolioManifest) -> CombinedPortfolioResu
             strategy.symbol for strategy in manifest.strategies
         ],
     )
-    if not export_path.is_file() or export_path.stat().st_mtime + 2.0 < started_at:
-        raise ValueError("Combined tester did not write a fresh equity export")
-    shutil.copy2(export_path, build_dir / export_file)
-    # Learn server→company from the report before verification so a mismatch
-    # still teaches the cache and later companies can pre-skip.
+    # Check report identity even when the EA wrote no export; otherwise a test
+    # on the wrong broker is misreported as an equity-export failure.
     report_preview = extract_full_report_metrics(report_path)
     preview_metrics = report_preview.get("metrics")
-    if isinstance(preview_metrics, dict) and terminal_server:
+    if isinstance(preview_metrics, dict):
         learned = _report_company(preview_metrics)
         if learned is not None:
-            record_server_company(terminal_server, learned)
+            if terminal_server:
+                record_server_company(terminal_server, learned)
+            if learned.casefold() != manifest.company.casefold():
+                raise BrokerMismatchError(
+                    expected_company=manifest.company, terminal_company=learned
+                )
+    if not export_path.is_file():
+        raise ValueError(
+            f"Combined tester wrote report {report_path} but no equity export "
+            f"at {export_path}"
+        )
+    if export_path.stat().st_mtime + 2.0 < started_at:
+        raise ValueError(f"Combined tester equity export is stale: {export_path}")
+    shutil.copy2(export_path, build_dir / export_file)
     result = parse_combined_portfolio_result(
         manifest=manifest,
         report_path=report_path,

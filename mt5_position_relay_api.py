@@ -160,11 +160,22 @@ class PositionRelayOptimizerApi:
             body={"op": "markRunning", "runId": run_id},
         )
 
-    def touch_heartbeat(self, *, busy: bool = False) -> None:
+    def touch_heartbeat(
+        self,
+        *,
+        busy: bool = False,
+        activity: str | None = None,
+        broker_state: dict | None = None,
+    ) -> None:
+        body: dict[str, Any] = {"op": "heartbeat", "busy": busy}
+        if activity is not None:
+            body["activity"] = activity
+        if broker_state is not None:
+            body["brokerState"] = broker_state
         self._request(
             "POST",
             "/api/optimizer/worker",
-            body={"op": "heartbeat", "busy": busy},
+            body=body,
         )
 
     def mark_command_done(
@@ -182,6 +193,54 @@ class PositionRelayOptimizerApi:
         if error is not None:
             body["error"] = error
         self._request("POST", "/api/optimizer/worker", body=body)
+
+    def fail_orphaned_broker_switches(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failOrphanedBrokerSwitches"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def fail_orphaned_portfolio_commands(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failOrphanedPortfolioCommands"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def fail_orphaned_robustness_commands(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failOrphanedRobustnessCommands"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def fail_interrupted_commands_on_stop(self) -> int:
+        payload = self._request(
+            "POST",
+            "/api/optimizer/worker",
+            body={"op": "failInterruptedOnStop"},
+        )
+        raw = payload.get("failedCount") if isinstance(payload, dict) else 0
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError):
+            return 0
 
     def start_run(
         self,
@@ -226,7 +285,7 @@ class PositionRelayOptimizerApi:
     def clear_optimization_data(self) -> None:
         self._request("POST", "/api/optimizer/worker", body={"op": "clearData"})
 
-    def apply_skip_robustness(
+    def apply_robustness_check(
         self,
         *,
         result_id: str,
@@ -238,7 +297,7 @@ class PositionRelayOptimizerApi:
         ceiling_dd_pct: float,
     ) -> None:
         body: dict[str, Any] = {
-            "op": "applySkipRobustness",
+            "op": "applyRobustnessCheck",
             "resultId": result_id,
             "passed": passed,
             "comboCount": combo_count,
@@ -250,6 +309,35 @@ class PositionRelayOptimizerApi:
         if max_combo_dd_pct is not None:
             body["maxComboDdPct"] = max_combo_dd_pct
         self._request("POST", "/api/optimizer/worker", body=body)
+
+    def report_workload(
+        self,
+        *,
+        command_ids: list[str],
+        segment: str,
+        sequence: int,
+        status: str,
+        phase: str | None,
+        elapsed_ms: int,
+        context_key: str | None,
+        display: dict[str, Any],
+    ) -> None:
+        """Best-effort command telemetry. Failures are logged and never raised."""
+        body: dict[str, Any] = {
+            "op": "workloadProgress",
+            "commandIds": command_ids,
+            "segment": segment,
+            "sequence": sequence,
+            "status": status,
+            "phase": phase,
+            "elapsedMs": elapsed_ms,
+            "contextKey": context_key,
+            "display": display,
+        }
+        try:
+            self._request("POST", "/api/optimizer/worker", body=body)
+        except Exception as exc:  # noqa: BLE001 — telemetry must not change command outcome
+            print(f"WARNING: workloadProgress failed: {exc}", file=sys.stderr)
 
     def claim_pending_command(
         self, *, interruptible_only: bool = False, favorite_only: bool = False,

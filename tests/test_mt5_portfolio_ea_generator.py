@@ -40,7 +40,7 @@ def _manifest(count: int) -> PortfolioManifest:
 
 
 def _sets_dir() -> Path:
-    return Path(__file__).resolve().parents[2] / "EAs" / "Favorites" / "sets"
+    return Path(__file__).resolve().parents[3] / "EAs" / "Favorites" / "sets"
 
 
 def test_generated_ea_keeps_same_symbol_instances_separate() -> None:
@@ -76,7 +76,7 @@ def test_canonical_ea_revision_matches_checked_in_identity() -> None:
 
     identity = json.loads(
         (
-            Path(__file__).resolve().parents[2]
+            Path(__file__).resolve().parents[3]
             / "lib"
             / "optimizations"
             / "canonical-ea-revision.json"
@@ -190,3 +190,84 @@ def test_sample_requires_operator_broker_utc_offset() -> None:
             sets_dir=_sets_dir(),
             sample_cutoff=date(2026, 10, 22),
         )
+
+
+def test_missing_ea_source_raises_clear_error(monkeypatch) -> None:
+    import mt5_portfolio_ea_generator as gen
+
+    monkeypatch.setattr(gen, "PACKAGE_ROOT", Path("Z:/nonexistent/a/b"))
+    monkeypatch.setenv("EAS_SRC", "Z:/nonexistent/eas")
+    monkeypatch.setenv("PORTFOLIO_EA", "YourExpert")
+    with pytest.raises(FileNotFoundError, match=r"YourExpert\.mq5 source"):
+        gen.canonical_ea_revision()
+
+
+def test_generated_ea_isolates_htf_rsi_state_and_defaults_legacy_sets() -> None:
+    source = generate_portfolio_ea(_manifest(2), sets_dir=_sets_dir())
+    assert "int htfRsiHandle;" in source
+    assert "bool useHtfRsi;" in source
+    assert "double htfRsi[];" in source
+    assert "gPortfolioContexts[index].htfRsiHandle = htfRsiHandle;" in source
+    assert "htfRsiHandle = gPortfolioContexts[index].htfRsiHandle;" in source
+    assert "gPortfolioContexts[index].useHtfRsi = useHtfRsi;" in source
+    assert "useHtfRsi = gPortfolioContexts[index].useHtfRsi;" in source
+    assert (
+        "ArrayResize(gPortfolioContexts[index].htfRsi, ArraySize(htfRsi));"
+        in source
+    )
+    assert (
+        "if(ArraySize(htfRsi) > 0) "
+        "ArrayCopy(gPortfolioContexts[index].htfRsi, htfRsi);"
+        in source
+    )
+    assert (
+        "ArrayResize(htfRsi, ArraySize(gPortfolioContexts[index].htfRsi));"
+        in source
+    )
+    assert (
+        "if(ArraySize(gPortfolioContexts[index].htfRsi) > 0) "
+        "ArrayCopy(htfRsi, gPortfolioContexts[index].htfRsi);"
+        in source
+    )
+    assert "ArraySetAsSeries(htfRsi, true);" in source
+    assert "ArrayResize(htfRsi, 0);" in source
+    assert "htfRsiHandle = INVALID_HANDLE;" in source
+    assert "useHtfRsi = false;" in source
+    assert "CopyBuffer(htfRsiHandle, 0, SHIFT, 1, htfRsi) >= 1" in source
+    assert "BarsCalculated(htfRsiHandle)" not in source
+    assert "HTF_RSI_TIMEFRAME = PERIOD_CURRENT;" in source
+    assert "HTF_RSI_LONG_MIN = 20;" in source
+    assert "HTF_RSI_LONG_MAX = 80;" in source
+    assert "HTF_RSI_SHORT_MIN = 20;" in source
+    assert "HTF_RSI_SHORT_MAX = 80;" in source
+
+
+def test_generated_ea_emits_explicit_htf_rsi_set_values(tmp_path: Path) -> None:
+    raw = (_sets_dir() / "EURUSD_M15_Classic_pass94051.set").read_bytes()
+    legacy_text = raw.decode(
+        "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    )
+    (tmp_path / "EURUSD_M15_Classic_pass94051.set").write_text(
+        legacy_text
+        + "\nHTF_RSI_TIMEFRAME=16388||15||1||49153||N"
+        + "\nHTF_RSI_LONG_MIN=30||20||10||70||N"
+        + "\nHTF_RSI_LONG_MAX=60||30||10||80||N"
+        + "\nHTF_RSI_SHORT_MIN=40||20||10||70||N"
+        + "\nHTF_RSI_SHORT_MAX=70||30||10||80||N\n",
+        encoding="utf-8",
+    )
+    source = generate_portfolio_ea(_manifest(1), sets_dir=tmp_path)
+    assert "HTF_RSI_TIMEFRAME = (ENUM_TIMEFRAMES)16388;" in source
+    assert "HTF_RSI_LONG_MIN = 30;" in source
+    assert "HTF_RSI_LONG_MAX = 60;" in source
+    assert "HTF_RSI_SHORT_MIN = 40;" in source
+    assert "HTF_RSI_SHORT_MAX = 70;" in source
+
+
+def test_missing_ea_name_raises_clear_error(monkeypatch) -> None:
+    import mt5_portfolio_ea_generator as gen
+
+    monkeypatch.delenv("PORTFOLIO_EA", raising=False)
+    monkeypatch.delenv("MT5_EXPERT", raising=False)
+    with pytest.raises(FileNotFoundError, match="set PORTFOLIO_EA"):
+        gen.canonical_ea_revision()

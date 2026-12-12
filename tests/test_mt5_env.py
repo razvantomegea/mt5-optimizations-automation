@@ -61,6 +61,30 @@ def test_load_repo_env_prefers_env_local_over_env(
     assert os.environ["POSITIONRELAY_USER_ID"] == "from-env-local"
 
 
+def test_load_repo_env_reads_operator_env_after_env(
+    mt5_env_module,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package_root = mt5_env_module.PACKAGE_ROOT
+
+    (package_root / ".env").write_text(
+        "POSITIONRELAY_USER_ID=from-env\n",
+        encoding="utf-8",
+    )
+    (package_root / "operator.env").write_text(
+        "POSITIONRELAY_USER_ID=from-operator-env\n"
+        "POSITIONRELAY_SKIP_ACCESS_CHECK=1\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("POSITIONRELAY_USER_ID", raising=False)
+    monkeypatch.delenv("POSITIONRELAY_SKIP_ACCESS_CHECK", raising=False)
+    mt5_env_module.load_repo_env()
+
+    assert os.environ["POSITIONRELAY_USER_ID"] == "from-env"
+    assert os.environ["POSITIONRELAY_SKIP_ACCESS_CHECK"] == "1"
+
+
 def test_load_repo_env_does_not_overwrite_existing_env(
     mt5_env_module,
     monkeypatch: pytest.MonkeyPatch,

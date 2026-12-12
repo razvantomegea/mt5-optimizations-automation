@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import os
 import re
 import sys
+import uuid
 from dataclasses import asdict, is_dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mt5_equity_metrics import attach_equity_to_deal_events, parse_deal_events
 from mt5_opt_report import parse_optional_int, read_report_text, worksheet_rows
@@ -92,11 +95,271 @@ def extract_equity_curve(report_path: Path) -> list[dict[str, Any]]:
     ]
 
 
+WORKLOAD_TIMING_REVISION = "workload-v1"
+WORKLOAD_ATTEMPT_ENV = "POSITIONRELAY_WORKLOAD_ATTEMPT_ID"
+WORKLOAD_BROKER_ENV = "POSITIONRELAY_WORKLOAD_BROKER_ID"
+_WORKLOAD_MAX_ELAPSED_MS = 365 * 24 * 60 * 60 * 1000
+_MANIFEST_CHUNK = 100
+_MANIFEST_JOB_CAP = 1_000_000
+
+Clock = Callable[[], float]
+
+
+def canonical_sha256(value: Any) -> str:
+    """SHA256 of canonical JSON. Callers must pass only non-secret fields."""
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def workload_context_key(fields: dict[str, Any]) -> str:
+    """Hash canonical workload inputs into a key for timing samples."""
+    return canonical_sha256({"revision": WORKLOAD_TIMING_REVISION, **fields})
+
+
+def sha256_file(path: Path) -> str | None:
+    """Hash file contents in chunks and return no digest if reading fails."""
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def workload_attempt_id_from_env() -> str | None:
+    """Read the workload attempt ID supplied by the worker."""
+    raw = os.environ.get(WORKLOAD_ATTEMPT_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        uuid.UUID(raw)
+    except ValueError:
+        return None
+    return raw
+
+
+def workload_job_descriptor(
+    *,
+    index: int,
+    symbol: str,
+    timeframe: str,
+    param_file: str,
+    context_key: str | None,
+) -> dict[str, Any] | None:
+    """Safe manifest row. None means this batch cannot publish a complete list."""
+    if not isinstance(index, int) or index < 1 or index > _MANIFEST_JOB_CAP:
+        return None
+    safe_symbol = symbol.strip()
+    safe_timeframe = timeframe.strip()
+    safe_param = Path(param_file).name.strip()
+    if (
+        not safe_symbol
+        or len(safe_symbol) > 128
+        or not safe_timeframe
+        or len(safe_timeframe) > 32
+        or not safe_param
+        or len(safe_param) > 256
+    ):
+        return None
+    if context_key is not None and not re.fullmatch(r"[0-9a-f]{64}", context_key):
+        context_key = None
+    return {
+        "index": index,
+        "symbol": safe_symbol,
+        "timeframe": safe_timeframe,
+        "paramFile": safe_param,
+        "contextKey": context_key,
+    }
+
+
+def build_job_workload_context(
+    *,
+    broker_id: str | None,
+    symbol: str,
+    timeframe: str,
+    set_sha256: str | None,
+    expert: str,
+    from_date: str,
+    to_date: str,
+    model: str,
+    optimization: str,
+    currency: str,
+    deposit: str,
+    drawdown_target: str,
+    auto_validation: bool,
+    robustness_check: bool,
+    delay_seconds: float,
+) -> str | None:
+    """Null when any actual comparison input is missing. Never hashes secrets."""
+    if (
+        not broker_id
+        or not broker_id.strip()
+        or not set_sha256
+        or not re.fullmatch(r"[0-9a-f]{64}", set_sha256)
+        or not expert.strip()
+        or not symbol.strip()
+        or not timeframe.strip()
+    ):
+        return None
+    return workload_context_key(
+        {
+            "kind": "job",
+            "brokerId": broker_id.strip(),
+            "symbol": symbol.strip(),
+            "timeframe": timeframe.strip(),
+            "setSha256": set_sha256,
+            "expert": expert.strip(),
+            "fromDate": from_date,
+            "toDate": to_date,
+            "model": str(model),
+            "optimization": str(optimization),
+            "currency": str(currency),
+            "deposit": str(deposit),
+            "drawdownTarget": str(drawdown_target),
+            "autoValidation": bool(auto_validation),
+            "robustnessCheck": bool(robustness_check),
+            "delaySeconds": float(delay_seconds),
+        }
+    )
+
+
+class JobWorkloadSpan:
+    """One batch job envelope. Telemetry failures stay inside the span."""
+
+    def __init__(
+        self,
+        reporter: Any,
+        *,
+        job_index: int,
+        context_key: str | None,
+        clock: Clock,
+    ) -> None:
+        self._reporter = reporter
+        self._job_index = job_index
+        self._context_key = context_key
+        self._clock = clock
+        self._started = clock()
+        self._sequence = 0
+        self._phase: str | None = None
+        self._status = "failed"
+        self._closed = False
+
+    def begin(self) -> None:
+        """Emit the initial running event for this job."""
+        self._emit("running")
+
+    def phase(self, phase: str) -> None:
+        """Emit a running event when the job phase changes."""
+        if self._closed:
+            return
+        self._phase = phase
+        self._emit("running")
+
+    def finish(self, status: str) -> None:
+        """Record and emit the job's terminal status."""
+        if self._closed:
+            return
+        self._status = status
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._emit(self._status)
+
+    def _emit(self, status: str) -> None:
+        """Send sequenced job progress with elapsed time and context."""
+        self._sequence += 1
+        elapsed_ms = int((self._clock() - self._started) * 1000)
+        if elapsed_ms < 0:
+            elapsed_ms = 0
+        elif elapsed_ms > _WORKLOAD_MAX_ELAPSED_MS:
+            elapsed_ms = _WORKLOAD_MAX_ELAPSED_MS
+        report = getattr(self._reporter, "workload_progress", None)
+        if not callable(report):
+            return
+        try:
+            report(
+                job_index=self._job_index,
+                sequence=self._sequence,
+                status=status,
+                phase=self._phase,
+                elapsed_ms=elapsed_ms,
+                context_key=self._context_key,
+            )
+        except Exception as exc:  # noqa: BLE001 — telemetry must not change the job
+            print(f"  WARNING: workload progress failed: {exc}", file=sys.stderr)
+
+
 class NoopReporter:
     """Null object: every reporter call is a silent no-op."""
 
     def __getattr__(self, _name: str) -> Any:
         return lambda *args, **kwargs: None
+
+
+class TimingsCsvReporter:
+    """Appends each job phase change to a local CSV, then forwards to the wrapped reporter."""
+
+    _HEADER = ("job_index", "phase", "status", "elapsed_ms", "recorded_at_utc")
+
+    def __init__(self, inner: Any, path: Path) -> None:
+        self._inner = inner
+        self._path = path
+        self._disabled = False
+
+    def workload_progress(
+        self,
+        *,
+        job_index: int,
+        sequence: int,
+        status: str,
+        phase: str | None,
+        elapsed_ms: int,
+        context_key: str | None,
+    ) -> None:
+        try:
+            if not self._disabled:
+                self._append(
+                    (
+                        job_index,
+                        phase or "",
+                        status,
+                        elapsed_ms,
+                        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    )
+                )
+        except OSError as exc:
+            self._disabled = True
+            print(f"WARNING: timings CSV disabled: {exc}", file=sys.stderr)
+        finally:
+            self._forward(
+                job_index=job_index,
+                sequence=sequence,
+                status=status,
+                phase=phase,
+                elapsed_ms=elapsed_ms,
+                context_key=context_key,
+            )
+
+    def _forward(self, **kwargs: Any) -> None:
+        report = getattr(self._inner, "workload_progress", None)
+        if callable(report):
+            report(**kwargs)
+
+    def _append(self, row: tuple[Any, ...]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not self._path.exists() or self._path.stat().st_size == 0
+        with self._path.open("a", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            if new_file:
+                writer.writerow(self._HEADER)
+            writer.writerow(row)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class OptimizationApiReporter:
@@ -107,6 +370,10 @@ class OptimizationApiReporter:
         self._api = api
         self._job_index = 0
         self._report_stem = ""
+        self._attempt_id = workload_attempt_id_from_env()
+        self._manifest_sequence = 0
+        self._manifest_chunks: list[dict[str, Any]] = []
+        self._failed_chunk_offsets: set[int] = set()
 
     def _safe(self, event_type: str, payload: dict[str, Any]) -> None:
         try:
@@ -228,12 +495,12 @@ class OptimizationApiReporter:
             },
         )
 
-    def apply_skip_robustness(self, *, row: dict[str, Any], gate: Any) -> None:
-        """Patch dashboard result after Skip Robustness (not validation_result upsert)."""
+    def apply_robustness_check(self, *, row: dict[str, Any], gate: Any) -> None:
+        """Patch dashboard result after Robustness Check (not validation_result upsert)."""
         pass_id = parse_optional_int(row.get("pass_id"))
         if pass_id is None:
             print(
-                f"  WARNING: apply_skip_robustness skipped: invalid pass_id={row.get('pass_id')!r}",
+                f"  WARNING: apply_robustness_check skipped: invalid pass_id={row.get('pass_id')!r}",
                 file=sys.stderr,
             )
             return
@@ -243,7 +510,7 @@ class OptimizationApiReporter:
             pass_id=pass_id,
         )
         try:
-            self._api.apply_skip_robustness(
+            self._api.apply_robustness_check(
                 result_id=result_id,
                 passed=bool(gate.passed),
                 reject_reason=gate.reject_reason or None,
@@ -255,7 +522,7 @@ class OptimizationApiReporter:
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001
-            print(f"  WARNING: API apply_skip_robustness failed: {exc}", file=sys.stderr)
+            print(f"  WARNING: API apply_robustness_check failed: {exc}", file=sys.stderr)
 
     def run_completed(self, *, status: str = "completed", error: str = "") -> None:
         self._safe(
@@ -265,6 +532,112 @@ class OptimizationApiReporter:
 
     def run_failed(self, error: str) -> None:
         self._safe("run_failed", {"error": error})
+
+    def publish_workload_manifest(self, jobs: list[dict[str, Any]]) -> None:
+        """Chunk the actual job list. A failed chunk is remembered for one later retry."""
+        if not self._attempt_id:
+            return
+        total = len(jobs)
+        if total > _MANIFEST_JOB_CAP:
+            print(
+                "  WARNING: workload manifest skipped; batch exceeds reporting capacity",
+                file=sys.stderr,
+            )
+            return
+        self._manifest_chunks = []
+        self._failed_chunk_offsets = set()
+        offsets = range(0, total, _MANIFEST_CHUNK) if total else range(1)
+        for offset in offsets:
+            chunk = jobs[offset : offset + _MANIFEST_CHUNK] if total else []
+            self._manifest_sequence += 1
+            payload = {
+                "attemptId": self._attempt_id,
+                "totalJobs": total,
+                "offset": offset if total else 0,
+                "sequence": self._manifest_sequence,
+                "jobs": chunk,
+            }
+            self._manifest_chunks.append(payload)
+            if not self._post_manifest(payload):
+                self._failed_chunk_offsets.add(payload["offset"])
+            if total == 0:
+                break
+
+    def workload_progress(
+        self,
+        *,
+        job_index: int,
+        sequence: int,
+        status: str,
+        phase: str | None,
+        elapsed_ms: int,
+        context_key: str | None,
+    ) -> None:
+        """Post job progress and recover from a missing manifest when possible."""
+        if not self._attempt_id:
+            return
+        payload = {
+            "attemptId": self._attempt_id,
+            "index": job_index,
+            "sequence": sequence,
+            "status": status,
+            "phase": phase,
+            "elapsedMs": elapsed_ms,
+            "contextKey": context_key,
+        }
+        try:
+            retried: set[int] = set()
+            self._retry_failed_chunks(retried)
+            result = self._post_workload("workload_progress", payload)
+            if result == "missing_manifest":
+                self._resend_manifest_chunks(retried)
+                self._post_workload("workload_progress", payload)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"  WARNING: API workload_progress failed: {exc}", file=sys.stderr)
+
+    def _retry_failed_chunks(self, retried: set[int]) -> None:
+        """Retry failed manifest offsets once per progress event."""
+        for payload in self._manifest_chunks:
+            offset = int(payload["offset"])
+            if offset not in self._failed_chunk_offsets or offset in retried:
+                continue
+            retried.add(offset)
+            if self._post_manifest(payload):
+                self._failed_chunk_offsets.discard(offset)
+
+    def _resend_manifest_chunks(self, retried: set[int]) -> None:
+        """One extra send per chunk that was not already retried for this progress event."""
+        for payload in self._manifest_chunks:
+            offset = int(payload["offset"])
+            if offset in retried:
+                continue
+            retried.add(offset)
+            if self._post_manifest(payload):
+                self._failed_chunk_offsets.discard(offset)
+            else:
+                self._failed_chunk_offsets.add(offset)
+
+    def _post_manifest(self, payload: dict[str, Any]) -> bool:
+        """Return whether the server accepted this manifest chunk."""
+        return self._post_workload("workload_manifest", payload) == "ok"
+
+    def _post_workload(self, event_type: str, payload: dict[str, Any]) -> str:
+        """Classify workload post outcomes for the manifest recovery logic."""
+        try:
+            self._api.post_run_event(self.run_id, event_type, payload)
+            return "ok"
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            if "Workload manifest missing" in text or (
+                "HTTP 409" in text and "manifest" in text.lower()
+            ):
+                return "missing_manifest"
+            print(f"  WARNING: API {event_type} failed: {exc}", file=sys.stderr)
+            return "failed"
 
 
 def create_reporter() -> OptimizationApiReporter | NoopReporter:

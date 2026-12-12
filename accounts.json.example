@@ -1,0 +1,11 @@
+{
+  "accounts": [
+    {
+      "id": "pepperstone",
+      "company": "Pepperstone Group Limited",
+      "server": "BROKER-SERVER-NAME",
+      "login": "ACCOUNT-NUMBER",
+      "password": "PASSWORD"
+    }
+  ]
+}

@@ -1,12 +1,13 @@
-"""Generate one tester EA from the canonical TrendReversal source and a manifest.
+"""Generate one tester EA from the canonical portfolio EA source and a manifest.
 
 The generated file is a build artifact. It switches all strategy-local globals
-between instances before invoking the unchanged TrendReversal bar pipeline.
+between instances before invoking the unchanged bar pipeline of the source EA.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -14,20 +15,60 @@ from pathlib import Path
 from mt5_portfolio_manifest import PortfolioManifest
 from mt5_workspace import PACKAGE_ROOT
 
-EA_ROOT = PACKAGE_ROOT.parent.parent / "EAs"
+
+def _ea_name() -> str:
+    """Stem of the portfolio EA: ``PORTFOLIO_EA``, else the ``MT5_EXPERT`` stem."""
+    raw = (os.environ.get("PORTFOLIO_EA") or os.environ.get("MT5_EXPERT") or "").strip()
+    name = Path(raw).stem if raw else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+        raise FileNotFoundError(
+            "Portfolio building needs the EA source: set PORTFOLIO_EA (or "
+            "MT5_EXPERT) to the expert name, e.g. <YourExpert>."
+        )
+    return name
+
+
+def _ea_source() -> Path:
+    """``<name>.mq5`` in the first EA root that has it (``include/`` sits beside it).
+
+    Portfolio builds need the EA *source* (a compiled .ex5 cannot be inlined).
+    The public subscriber image deliberately omits EA sources, so only a host
+    that mounts them (``EAS_SRC``, e.g. ``/opt/eas``) or runs from the monorepo
+    can build portfolios.
+    """
+    name = _ea_name()
+    candidates = [
+        Path(os.environ["EAS_SRC"]) if os.environ.get("EAS_SRC") else None,
+        PACKAGE_ROOT.parent.parent / "EAs",
+        Path("/opt/eas"),
+    ]
+    for candidate in candidates:
+        if candidate is not None and (candidate / f"{name}.mq5").is_file():
+            return candidate / f"{name}.mq5"
+    raise FileNotFoundError(
+        f"Portfolio building needs the {name}.mq5 source, which is not "
+        "available here. Mount it at /opt/eas (set EAS_SRC) or run from the "
+        "monorepo. Compiled .ex5 files cannot be used to build portfolios."
+    )
+
+
+def _local_include(name: str) -> Path | None:
+    path = _ea_source().parent / "include" / f"{name}.mqh"
+    return path if path.is_file() else None
+
 _INPUT_RE = re.compile(
     r"^input\s+(int|double|bool|ENUM_TIMEFRAMES|ENUM_DAY_OF_WEEK)\s+"
     r"([A-Z][A-Z_0-9]*)\s*=\s*([^;]+);$",
     re.MULTILINE,
 )
-_LOCAL_INCLUDE_RE = re.compile(r"^#include <(TrendReversal\w+|OnTesterEquityMetrics)\.mqh>$", re.MULTILINE)
+_INCLUDE_RE = re.compile(r"^#include <(\w+)\.mqh>$", re.MULTILINE)
 
 # All mutable globals in the canonical EA except CTrade, which is rebound by
 # magic on each context switch. A missing entry here is a portfolio isolation bug.
 _SCALARS = {
     "int": [
-        "gGroupIdCounter", "rsiHandle", "maHandle", "adxHandle", "atrHandle",
-        "currentDigits",
+        "gGroupIdCounter", "rsiHandle", "htfRsiHandle", "maHandle", "adxHandle",
+        "atrHandle", "currentDigits",
     ],
     "double": [
         "currentHigh", "currentLow", "currentClose", "currentOpen",
@@ -35,42 +76,43 @@ _SCALARS = {
         "lastLongSignalTp", "lastShortSignalTp", "gPeakEquity", "gPeakBalance",
     ],
     "datetime": ["lastBarTime", "lastLongSignalBar", "lastShortSignalBar"],
-    "bool": ["useTimeframe", "gTradingHalted"],
+    "bool": ["useTimeframe", "useHtfRsi", "gTradingHalted"],
     "ISwing": ["swing"],
     "ENUM_TIMEFRAMES": ["TIMEFRAME"],
 }
 _ARRAYS = {
     "TradeGroup": ["longGroups", "shortGroups"],
-    "double": ["rsi", "ma", "adx", "plus_di", "minus_di", "atr"],
+    "double": ["rsi", "htfRsi", "ma", "adx", "plus_di", "minus_di", "atr"],
 }
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9._#-]{1,64}$")
 _TIMEFRAMES = {"M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"}
 
 
 def canonical_ea_revision() -> str:
-    """Stable hash of TrendReversal.mq5 plus its inlined local includes.
+    """Stable hash of the portfolio EA source plus its inlined local includes.
 
     Combined portfolio builds and verified summaries include this revision so a
     behavior change such as MAX_GROUP_POSITIONS cannot keep an older verified
     snapshot displayable.
     """
-    source = (EA_ROOT / "TrendReversal.mq5").read_text(encoding="utf-8-sig")
+    source = _ea_source().read_text(encoding="utf-8-sig")
     digest = hashlib.sha256()
     digest.update(source.encode("utf-8"))
-    for name in _LOCAL_INCLUDE_RE.findall(source):
-        include = (EA_ROOT / "include" / f"{name}.mqh").read_text(encoding="utf-8-sig")
-        digest.update(include.encode("utf-8"))
+    for name in _INCLUDE_RE.findall(source):
+        include = _local_include(name)
+        if include is not None:
+            digest.update(include.read_text(encoding="utf-8-sig").encode("utf-8"))
     return digest.hexdigest()
 
 
 def _read_canonical_ea() -> str:
-    source = (EA_ROOT / "TrendReversal.mq5").read_text(encoding="utf-8-sig")
+    source = _ea_source().read_text(encoding="utf-8-sig")
 
     def inline_include(match: re.Match[str]) -> str:
-        name = match.group(1)
-        return (EA_ROOT / "include" / f"{name}.mqh").read_text(encoding="utf-8-sig")
+        include = _local_include(match.group(1))
+        return match.group(0) if include is None else include.read_text(encoding="utf-8-sig")
 
-    source = _LOCAL_INCLUDE_RE.sub(inline_include, source)
+    source = _INCLUDE_RE.sub(inline_include, source)
     source = re.sub(r'^input group .*$', '', source, flags=re.MULTILINE)
     source = _INPUT_RE.sub(lambda m: f"{m.group(1)} {m.group(2)} = {m.group(3)};", source)
     # Portfolio magic values are unique 64-bit numbers, beyond MQL5 int range.
@@ -89,10 +131,10 @@ def _read_canonical_ea() -> str:
 
 def _input_definitions(source: str) -> dict[str, tuple[str, str]]:
     result = {name: (kind, default.strip()) for kind, name, default in _INPUT_RE.findall(
-        (EA_ROOT / "TrendReversal.mq5").read_text(encoding="utf-8-sig")
+        _ea_source().read_text(encoding="utf-8-sig")
     )}
     if not result or "EXPERT_MAGIC" not in result:
-        raise ValueError("Canonical TrendReversal inputs could not be parsed")
+        raise ValueError(f"Inputs of {_ea_source().name} could not be parsed")
     return result
 
 
@@ -255,9 +297,10 @@ def generate_portfolio_ea(
             )
     save_lines.append("  }")
     load_lines += [
-        "   ArraySetAsSeries(rsi, true); ArraySetAsSeries(ma, true);",
-        "   ArraySetAsSeries(adx, true); ArraySetAsSeries(plus_di, true);",
-        "   ArraySetAsSeries(minus_di, true); ArraySetAsSeries(atr, true);",
+        "   ArraySetAsSeries(rsi, true); ArraySetAsSeries(htfRsi, true);",
+        "   ArraySetAsSeries(ma, true); ArraySetAsSeries(adx, true);",
+        "   ArraySetAsSeries(plus_di, true); ArraySetAsSeries(minus_di, true);",
+        "   ArraySetAsSeries(atr, true);",
         "   trade.SetExpertMagicNumber((ulong)EXPERT_MAGIC);", "  }",
     ]
 
@@ -452,14 +495,17 @@ def generate_portfolio_ea(
         "   for(int i = 0; i < PORTFOLIO_STRATEGY_COUNT; i++)",
         "     {",
         "      ArrayResize(longGroups, 0); ArrayResize(shortGroups, 0);",
-        "      ArrayResize(rsi, 0); ArrayResize(ma, 0); ArrayResize(adx, 0);",
-        "      ArrayResize(plus_di, 0); ArrayResize(minus_di, 0); ArrayResize(atr, 0);",
-        "      rsiHandle = INVALID_HANDLE; maHandle = INVALID_HANDLE;",
-        "      adxHandle = INVALID_HANDLE; atrHandle = INVALID_HANDLE;",
+        "      ArrayResize(rsi, 0); ArrayResize(htfRsi, 0); ArrayResize(ma, 0);",
+        "      ArrayResize(adx, 0); ArrayResize(plus_di, 0);",
+        "      ArrayResize(minus_di, 0); ArrayResize(atr, 0);",
+        "      rsiHandle = INVALID_HANDLE; htfRsiHandle = INVALID_HANDLE;",
+        "      maHandle = INVALID_HANDLE; adxHandle = INVALID_HANDLE;",
+        "      atrHandle = INVALID_HANDLE;",
         "      gGroupIdCounter = 0; lastBarTime = 0;",
         "      lastLongSignalBar = 0; lastShortSignalBar = 0;",
         "      lastLongSignalTp = 0; lastShortSignalTp = 0;",
-        "      swing.calculatedAt = 0; cachedMinTP = 0; useTimeframe = false;",
+        "      swing.calculatedAt = 0; cachedMinTP = 0;",
+        "      useTimeframe = false; useHtfRsi = false;",
         "      ApplyPortfolioConfig(i);",
         *(
             [
