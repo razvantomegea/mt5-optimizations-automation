@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -300,8 +301,13 @@ def _ensure_exists(path: Path, label: str) -> None:
 
 
 def resolve_mt5_data_dir(*, terminal: Path, portable: bool, mt5_data: str | None) -> Path:
+    from mt5_paths import mt5_portable_from_env
+
     install_dir = terminal.parent
-    if portable:
+    if portable or mt5_portable_from_env():
+        return install_dir
+    # Wine sandbox /portable installs keep MQL5 beside terminal64.exe.
+    if (install_dir / "MQL5").is_dir() and sys.platform != "win32":
         return install_dir
     if mt5_data:
         data = Path(mt5_data).expanduser().resolve()

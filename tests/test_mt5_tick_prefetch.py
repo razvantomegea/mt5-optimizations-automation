@@ -33,7 +33,7 @@ def test_write_ini_tester_only_unchanged(tmp_path: Path) -> None:
     write_ini(
         path,
         {
-            "Expert": "TrendReversal.ex5",
+            "Expert": "YourExpert.ex5",
             "Symbol": "EURUSD",
             "Period": "M15",
             "Model": "1",
@@ -55,7 +55,7 @@ def test_write_ini_tester_only_unchanged(tmp_path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     assert text.startswith("[Tester]\n")
     assert "[StartUp]" not in text
-    assert "Expert=TrendReversal.ex5" in text
+    assert "Expert=YourExpert.ex5" in text
     assert "ShutdownTerminal=1" in text
 
 

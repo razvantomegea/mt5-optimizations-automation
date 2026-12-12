@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mt5_paths import default_terminal_arg
+from mt5_paths import default_terminal_arg, mt5_portable_from_env
 from mt5_workspace import PACKAGE_ROOT
 
 ARTIFACT_PATHS = (
@@ -33,6 +33,11 @@ def resolve_mt5_data_dir(*, terminal: str, mt5_data: str | None) -> Path:
         return Path(explicit).resolve()
 
     install_dir = Path(terminal).parent
+    # Portable Wine/sandbox installs keep MQL5 next to terminal64.exe.
+    if mt5_portable_from_env() or (
+        sys.platform != "win32" and (install_dir / "MQL5").is_dir()
+    ):
+        return install_dir.resolve()
 
     appdata = Path(os.environ.get("APPDATA", "")) / "MetaQuotes" / "Terminal"
     if not appdata.is_dir():

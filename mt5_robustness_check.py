@@ -1,12 +1,13 @@
-"""Skip Robustness: calendar-skip stress on Survivors (60 SKIP_* combos).
+"""Robustness Check: calendar-skip stress on Survivors (60 SKIP_* combos).
 
-See CONTEXT.md — Skip Robustness Optimization / Gate / Status.
+See CONTEXT.md — Robustness Check Optimization / Gate / Status.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import os
 import shutil
 import subprocess
 import sys
@@ -38,26 +39,28 @@ from mt5_set_files import read_set_file_text, resolve_mt5_data_dir
 from mt5_survivor_rank import row_is_survivor, validation_rank_key
 from mt5_tester_runtime import (
     build_tester_report_target,
+    cleanup_tester_ini,
     format_set_param_value,
+    prepare_tester_ini,
     resolve_report_path,
+    resolve_tester_common_auth,
     start_terminal,
     wait_for_terminal_exit,
-    write_ini,
 )
 from mt5_tick_prefetch import ensure_ticks
 from mt5_workspace import PACKAGE_ROOT
 
-SKIP_ROBUSTNESS_DD_MARGIN = 1.0
-SKIP_ROBUSTNESS_KEEP_LIMIT = 5
+ROBUSTNESS_CHECK_DD_MARGIN = 1.0
+ROBUSTNESS_CHECK_KEEP_LIMIT = 5
 ROBUSTNESS_FAILED_REASON = "robustness_failed"
 ROBUSTNESS_INCOMPLETE_REASON = "robustness_incomplete"
-SKIP_ROBUSTNESS_PASS_KEY = "skip_robustness_pass"
-SKIP_ROBUSTNESS_RUN_KEY = "skip_robustness_run"
+ROBUSTNESS_CHECK_PASS_KEY = "robustness_check_pass"
+ROBUSTNESS_CHECK_RUN_KEY = "robustness_check_run"
 DEFAULT_LEVERAGE = "1:33"
 DEFAULT_DEPOSIT = "100000"
 DEFAULT_CURRENCY = "USD"
 # Complete 60-combo real-ticks stress can run for hours; must stay finite for heartbeat.
-DEFAULT_SKIP_ROBUSTNESS_TIMEOUT_SEC = 14_400.0
+DEFAULT_ROBUSTNESS_CHECK_TIMEOUT_SEC = 14_400.0
 EXIT_INCOMPLETE = 3
 
 # Header-only CSV when survivors list is empty (README / Best summary contract).
@@ -77,13 +80,13 @@ SUMMARY_CSV_FIELDNAMES = [
     "keep",
     "reject_reason",
     "set_file",
-    SKIP_ROBUSTNESS_RUN_KEY,
-    SKIP_ROBUSTNESS_PASS_KEY,
+    ROBUSTNESS_CHECK_RUN_KEY,
+    ROBUSTNESS_CHECK_PASS_KEY,
 ]
 
 
 @dataclass(frozen=True)
-class SkipRobustnessGateResult:
+class RobustnessCheckGateResult:
     passed: bool
     baseline_dd_pct: float
     ceiling_dd_pct: float
@@ -93,24 +96,24 @@ class SkipRobustnessGateResult:
     incomplete: bool = False
 
 
-def skip_robustness_ceiling(
+def robustness_check_ceiling(
     baseline_dd_pct: float,
     *,
-    margin: float = SKIP_ROBUSTNESS_DD_MARGIN,
+    margin: float = ROBUSTNESS_CHECK_DD_MARGIN,
 ) -> float:
     return baseline_dd_pct + margin
 
 
-def evaluate_skip_robustness_gate(
+def evaluate_robustness_check_gate(
     *,
     combo_equity_dds: list[float],
     baseline_dd_pct: float,
-    margin: float = SKIP_ROBUSTNESS_DD_MARGIN,
+    margin: float = ROBUSTNESS_CHECK_DD_MARGIN,
     expected_combos: int = EXPECTED_SKIP_COMBINATIONS,
-) -> SkipRobustnessGateResult:
-    ceiling = skip_robustness_ceiling(baseline_dd_pct, margin=margin)
+) -> RobustnessCheckGateResult:
+    ceiling = robustness_check_ceiling(baseline_dd_pct, margin=margin)
     if len(combo_equity_dds) < expected_combos:
-        return SkipRobustnessGateResult(
+        return RobustnessCheckGateResult(
             passed=False,
             incomplete=True,
             baseline_dd_pct=baseline_dd_pct,
@@ -121,7 +124,7 @@ def evaluate_skip_robustness_gate(
         )
     max_dd = max(combo_equity_dds)
     passed = all(dd <= ceiling for dd in combo_equity_dds)
-    return SkipRobustnessGateResult(
+    return RobustnessCheckGateResult(
         passed=passed,
         incomplete=False,
         baseline_dd_pct=baseline_dd_pct,
@@ -135,14 +138,14 @@ def evaluate_skip_robustness_gate(
 def select_auto_stress_survivors(
     rows: list[dict[str, Any]],
     *,
-    limit: int = SKIP_ROBUSTNESS_KEEP_LIMIT,
+    limit: int = ROBUSTNESS_CHECK_KEEP_LIMIT,
 ) -> list[dict[str, Any]]:
     survivors = [r for r in rows if row_is_survivor(r)]
     survivors.sort(key=validation_rank_key, reverse=True)
     return survivors[: min(limit, len(survivors))]
 
 
-def set_supports_skip_robustness(set_path: Path) -> bool:
+def set_supports_robustness_check(set_path: Path) -> bool:
     """True when the .set declares both configured skip-day and skip-month inputs."""
     keys: set[str] = set()
     for raw in read_set_file_text(set_path).splitlines():
@@ -205,7 +208,7 @@ def load_optimization_equity_dds(xml_path: Path) -> list[float]:
     if not mapping.equity_dd:
         raise RuntimeError(
             f"Equity DD column unresolved in {xml_path.name}; "
-            "cannot evaluate skip robustness without drawdown measurements"
+            "cannot evaluate robustness check without drawdown measurements"
         )
     dds: list[float] = []
     for rec in records:
@@ -221,22 +224,22 @@ def _row_truthy(row: dict[str, Any], key: str) -> bool:
     return value is True or value in ("True", "true", "1", 1)
 
 
-def apply_skip_robustness_outcome(
+def apply_robustness_check_outcome(
     row: dict[str, Any],
-    gate: SkipRobustnessGateResult,
+    gate: RobustnessCheckGateResult,
 ) -> dict[str, Any]:
     updated = dict(row)
     if gate.incomplete:
         # Incomplete stress must not mutate keep / pass / reject_reason.
         return updated
 
-    updated[SKIP_ROBUSTNESS_RUN_KEY] = True
+    updated[ROBUSTNESS_CHECK_RUN_KEY] = True
     if gate.passed:
-        updated[SKIP_ROBUSTNESS_PASS_KEY] = True
+        updated[ROBUSTNESS_CHECK_PASS_KEY] = True
         updated["validation_pass"] = True
         return updated
 
-    updated[SKIP_ROBUSTNESS_PASS_KEY] = False
+    updated[ROBUSTNESS_CHECK_PASS_KEY] = False
     updated["validation_pass"] = False
     updated["keep"] = False
     existing = str(updated.get("reject_reason") or "").strip()
@@ -280,7 +283,7 @@ def update_best_csvs_for_outcome(
     *,
     best_dir: Path,
     set_file: Path,
-    gate: SkipRobustnessGateResult,
+    gate: RobustnessCheckGateResult,
 ) -> dict[str, Any] | None:
     summary_csv = best_dir / "best_summary.csv"
     survivors_csv = best_dir / "best_survivors.csv"
@@ -295,7 +298,7 @@ def update_best_csvs_for_outcome(
         row_name = Path(row_set).name if row_set else ""
         row_stem = Path(row_set).stem if row_set else ""
         if row_name == set_name or row_stem == set_stem:
-            matched = apply_skip_robustness_outcome(row, gate)
+            matched = apply_robustness_check_outcome(row, gate)
             new_summary.append(matched)
         else:
             new_summary.append(row)
@@ -392,6 +395,7 @@ def run_skip_stress_optimization(
         "ExpertParameters": stress_set_name,
         "Symbol": symbol,
         "Period": timeframe,
+        "Login": os.environ.get("MT5_LOGIN", "").strip(),
         "Model": "4",
         "ExecutionMode": "-1",
         "Optimization": "1",
@@ -410,7 +414,6 @@ def run_skip_stress_optimization(
         "UseCloud": "0",
         "Visual": "0",
     }
-    write_ini(ini_path, cfg)
     ensure_ticks(
         terminal=terminal,
         install_dir=install_dir,
@@ -420,21 +423,27 @@ def run_skip_stress_optimization(
         from_date=from_date,
         to_date=to_date,
     )
-    cmd = [str(terminal)]
-    if portable:
-        cmd.append("/portable")
-    cmd.append(f"/config:{ini_path}")
-
-    proc = start_terminal(cmd, cwd=install_dir)
+    launch_ini_path = ini_path
     try:
-        proc.wait(timeout=timeout_seconds if timeout_seconds > 0 else None)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        wait_for_terminal_exit(timeout_seconds=15.0, force_kill=True)
-        raise RuntimeError(
-            f"Skip robustness opt timed out after {timeout_seconds:.0f}s"
-        ) from None
+        launch_ini_path = prepare_tester_ini(
+            ini_path, cfg, common=resolve_tester_common_auth()
+        )
+        cmd = [str(terminal)]
+        if portable:
+            cmd.append("/portable")
+        cmd.append(f"/config:{launch_ini_path}")
+        proc = start_terminal(cmd, cwd=install_dir)
+        try:
+            proc.wait(timeout=timeout_seconds if timeout_seconds > 0 else None)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            wait_for_terminal_exit(timeout_seconds=15.0, force_kill=True)
+            raise RuntimeError(
+                f"Robustness check opt timed out after {timeout_seconds:.0f}s"
+            ) from None
+    finally:
+        cleanup_tester_ini(ini_path, launch_ini_path)
 
     xml_candidate = Path(str(report_base) + ".xml")
     if xml_candidate.is_file():
@@ -443,18 +452,18 @@ def run_skip_stress_optimization(
         report = resolve_report_path(report_base)
     except FileNotFoundError as exc:
         raise RuntimeError(
-            f"Skip robustness report missing (exit={proc.returncode})"
+            f"Robustness check report missing (exit={proc.returncode})"
         ) from exc
     if report.suffix.lower() == ".xml":
         return report
     xml_sibling = report.with_suffix(".xml")
     if xml_sibling.is_file():
         return xml_sibling
-    raise RuntimeError(f"Skip robustness XML not found next to {report}")
+    raise RuntimeError(f"Robustness check XML not found next to {report}")
 
 
 @dataclass(frozen=True)
-class SkipRobustnessRunParams:
+class RobustnessCheckRunParams:
     set_file: Path
     symbol: str
     timeframe: str
@@ -474,7 +483,7 @@ class SkipRobustnessRunParams:
     leverage: str = DEFAULT_LEVERAGE
     portable: bool = False
     timeout_seconds: float = 0.0
-    margin: float = SKIP_ROBUSTNESS_DD_MARGIN
+    margin: float = ROBUSTNESS_CHECK_DD_MARGIN
 
 
 def remove_favorites_artifacts(
@@ -532,17 +541,17 @@ def unfavorite_survivor_set(
 
 
 def stress_one_survivor(
-    params: SkipRobustnessRunParams,
+    params: RobustnessCheckRunParams,
     *,
     on_fail_unfavorite: Callable[[str, str], None] | None = None,
-) -> tuple[SkipRobustnessGateResult, dict[str, Any] | None]:
+) -> tuple[RobustnessCheckGateResult, dict[str, Any] | None]:
     if not params.set_file.is_file():
         raise FileNotFoundError(f"Survivor set not found: {params.set_file}")
 
     tester_dir = params.data_dir / "MQL5" / "Profiles" / "Tester"
     tester_dir.mkdir(parents=True, exist_ok=True)
     stress_name = f"skiprob_{params.set_file.stem}.set"
-    stress_path = params.work_dir / "skip_robustness" / stress_name
+    stress_path = params.work_dir / "robustness_check" / stress_name
     write_skip_stress_set(
         source_set=params.set_file,
         dest_set=stress_path,
@@ -568,7 +577,7 @@ def stress_one_survivor(
         timeout_seconds=params.timeout_seconds,
     )
     dds = load_optimization_equity_dds(xml_path)
-    gate = evaluate_skip_robustness_gate(
+    gate = evaluate_robustness_check_gate(
         combo_equity_dds=dds,
         baseline_dd_pct=params.baseline_dd_pct,
         margin=params.margin,
@@ -610,18 +619,18 @@ def stress_auto_top_survivors(
     portable: bool,
     timeout_seconds: float,
     db_reporter: Any | None = None,
-    limit: int = SKIP_ROBUSTNESS_KEEP_LIMIT,
-) -> list[SkipRobustnessGateResult]:
+    limit: int = ROBUSTNESS_CHECK_KEEP_LIMIT,
+) -> list[RobustnessCheckGateResult]:
     selected = select_auto_stress_survivors(rows, limit=limit)
-    results: list[SkipRobustnessGateResult] = []
+    results: list[RobustnessCheckGateResult] = []
     for row in selected:
         set_path = Path(str(row.get("set_file") or ""))
         if not set_path.is_file():
-            print(f"  Skip robustness: missing set {set_path}", file=sys.stderr)
+            print(f"  Robustness check: missing set {set_path}", file=sys.stderr)
             continue
-        if not set_supports_skip_robustness(set_path):
+        if not set_supports_robustness_check(set_path):
             print(
-                f"  Skip robustness: skipped {set_path.name} "
+                f"  Robustness check: skipped {set_path.name} "
                 f"(missing {SKIP_TRADE_DAY_INPUT}/{SKIP_MONTH_INPUT})",
                 file=sys.stderr,
             )
@@ -629,7 +638,7 @@ def stress_auto_top_survivors(
         baseline = to_float(row.get("realticks_equity_dd_pct"))
         if baseline is None:
             print(
-                f"  Skip robustness: missing realticks_equity_dd_pct for {set_path.name}",
+                f"  Robustness check: missing realticks_equity_dd_pct for {set_path.name}",
                 file=sys.stderr,
             )
             continue
@@ -637,9 +646,9 @@ def stress_auto_top_survivors(
         symbol = str(row.get("symbol") or "")
         timeframe = str(row.get("timeframe") or "")
         print(
-            f"  Skip robustness: {symbol} {timeframe} {set_path.name} "
+            f"  Robustness check: {symbol} {timeframe} {set_path.name} "
             f"baseline_DD={baseline:.4f}% "
-            f"ceiling={baseline + SKIP_ROBUSTNESS_DD_MARGIN:.4f}%"
+            f"ceiling={baseline + ROBUSTNESS_CHECK_DD_MARGIN:.4f}%"
         )
 
         def _on_fail_unfavorite(set_name: str, sym: str) -> None:
@@ -651,7 +660,7 @@ def stress_auto_top_survivors(
             )
 
         gate, updated = stress_one_survivor(
-            SkipRobustnessRunParams(
+            RobustnessCheckRunParams(
                 set_file=set_path,
                 symbol=symbol,
                 timeframe=timeframe,
@@ -686,7 +695,7 @@ def stress_auto_top_survivors(
         # Incomplete = no outcome write (dashboard stays retryable).
         if db_reporter is not None and not gate.incomplete:
             try:
-                db_reporter.apply_skip_robustness(
+                db_reporter.apply_robustness_check(
                     row=updated if updated is not None else row,
                     gate=gate,
                 )
@@ -696,7 +705,7 @@ def stress_auto_top_survivors(
     return results
 
 
-def run_skip_robustness_job(
+def run_robustness_check_job(
     *,
     set_file: Path,
     symbol: str,
@@ -719,7 +728,7 @@ def run_skip_robustness_job(
     timeout_seconds: float = 0.0,
     result_id: str = "",
     unfavorite_on_fail: bool = True,
-) -> SkipRobustnessGateResult:
+) -> RobustnessCheckGateResult:
     """Shared entry for CLI and heartbeat host (no subprocess)."""
 
     def _on_fail_unfavorite(set_name: str, sym: str) -> None:
@@ -733,7 +742,7 @@ def run_skip_robustness_job(
         )
 
     gate, _updated = stress_one_survivor(
-        SkipRobustnessRunParams(
+        RobustnessCheckRunParams(
             set_file=set_file,
             symbol=symbol,
             timeframe=timeframe,
@@ -763,7 +772,7 @@ def run_skip_robustness_job(
             from mt5_position_relay_api import PositionRelayOptimizerApi
 
             api = PositionRelayOptimizerApi.from_env()
-            api.apply_skip_robustness(
+            api.apply_robustness_check(
                 result_id=result_id.strip(),
                 passed=gate.passed,
                 reject_reason=gate.reject_reason or None,
@@ -773,10 +782,10 @@ def run_skip_robustness_job(
                 ceiling_dd_pct=gate.ceiling_dd_pct,
             )
         except Exception as exc:  # noqa: BLE001
-            print(f"WARNING: applySkipRobustness API failed: {exc}", file=sys.stderr)
+            print(f"WARNING: applyRobustnessCheck API failed: {exc}", file=sys.stderr)
     elif gate.incomplete:
         print(
-            f"WARNING: skip robustness incomplete "
+            f"WARNING: robustness check incomplete "
             f"(combos={gate.combo_count}/{EXPECTED_SKIP_COMBINATIONS}); "
             "leaving dashboard outcome unchanged",
             file=sys.stderr,
@@ -788,7 +797,7 @@ def run_skip_robustness_job(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
-            "Run Skip Robustness stress (SKIP_TRADE_DAY × SKIP_MONTH) on a Survivor."
+            "Run Robustness Check stress (SKIP_TRADE_DAY × SKIP_MONTH) on a Survivor."
         ),
     )
     p.add_argument("--set-file", required=True, help="Path to Best/sets/*.set")
@@ -830,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     timeout = 0.0 if args.timeout_minutes <= 0 else args.timeout_minutes * 60.0
 
-    gate = run_skip_robustness_job(
+    gate = run_robustness_check_job(
         set_file=Path(args.set_file),
         symbol=args.symbol,
         timeframe=args.timeframe,
@@ -856,20 +865,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if gate.incomplete:
         print(
-            f"Skip robustness INCOMPLETE "
+            f"Robustness check INCOMPLETE "
             f"combos={gate.combo_count} max_DD={gate.max_combo_dd_pct} "
             f"ceiling={gate.ceiling_dd_pct}"
         )
         return EXIT_INCOMPLETE
     if gate.passed:
         print(
-            f"Skip robustness PASS "
+            f"Robustness check PASS "
             f"combos={gate.combo_count} max_DD={gate.max_combo_dd_pct} "
             f"ceiling={gate.ceiling_dd_pct}"
         )
         return 0
     print(
-        f"Skip robustness FAIL "
+        f"Robustness check FAIL "
         f"combos={gate.combo_count} max_DD={gate.max_combo_dd_pct} "
         f"ceiling={gate.ceiling_dd_pct}"
     )

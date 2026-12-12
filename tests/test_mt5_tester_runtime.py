@@ -19,14 +19,20 @@ from mt5_tester_runtime import (
 
 
 def test_mt5_tester_memory_mb_sums_agent_working_sets() -> None:
-    with patch("mt5_tester_runtime.subprocess.run") as run:
+    with (
+        patch("mt5_tester_runtime._is_windows", return_value=True),
+        patch("mt5_tester_runtime.subprocess.run") as run,
+    ):
         run.return_value.returncode = 0
         run.return_value.stdout = '"metatester64.exe","123","Console","1","1,024 K"\n"metatester64.exe","456","Console","1","2,048 K"\n'
         assert mt5_tester_memory_mb() == 3.0
 
 
 def test_mt5_tester_memory_mb_fails_when_unavailable() -> None:
-    with patch("mt5_tester_runtime.subprocess.run") as run:
+    with (
+        patch("mt5_tester_runtime._is_windows", return_value=True),
+        patch("mt5_tester_runtime.subprocess.run") as run,
+    ):
         run.return_value.returncode = 1
         run.return_value.stderr = "Access denied"
         import pytest
@@ -117,9 +123,13 @@ def test_terminal_launch_starts_maximized_and_focused(tmp_path: Path) -> None:
         assert info.wShowWindow == SW_SHOWMAXIMIZED
         assert info.dwFlags & subprocess.STARTF_USESHOWWINDOW
         focus.assert_called_once_with(4242)
+        assert popen.call_args.args[0] == ["terminal64.exe"]
     else:
         assert "startupinfo" not in kwargs
-        focus.assert_called_once_with(4242)
+        focus.assert_not_called()
+        # Linux: wine + /portable wrapper.
+        assert popen.call_args.args[0][:2] == ["wine", "terminal64.exe"]
+        assert "/portable" in popen.call_args.args[0]
 
 
 def test_force_kill_terminal64_kills_metatester_agents() -> None:
@@ -140,6 +150,16 @@ def test_force_kill_terminal64_kills_metatester_agents() -> None:
         force_kill_terminal64()
     images = [cmd[2] for cmd in cmds if cmd[:2] == ["taskkill", "/IM"]]
     assert images == ["terminal64.exe", "metatester64.exe"]
+
+
+def test_mt5_tester_images_running_lists_live_images() -> None:
+    from mt5_tester_runtime import mt5_tester_images_running
+
+    def fake_running(image_name: str) -> bool:
+        return image_name == "terminal64.exe"
+
+    with patch("mt5_tester_runtime._image_running", side_effect=fake_running):
+        assert mt5_tester_images_running() == ["terminal64.exe"]
 
 
 def test_reap_mt5_listeners_kills_metatester_pid_on_port_3000() -> None:
@@ -381,3 +401,127 @@ def test_ensure_terminal_available_raises_for_foreign_terminal() -> None:
         else:
             raise AssertionError("expected RuntimeError")
     kill.assert_not_called()
+
+
+def test_to_wine_path_maps_posix_to_z_drive() -> None:
+    from mt5_tester_runtime import to_wine_path
+
+    assert to_wine_path("/opt/mt5/config/tester.ini") == r"Z:\opt\mt5\config\tester.ini"
+    assert to_wine_path(r"C:\Program Files\MT5\terminal64.exe") == (
+        r"C:\Program Files\MT5\terminal64.exe"
+    )
+
+
+def test_wrap_wine_cmd_translates_config_and_compile_paths() -> None:
+    from mt5_tester_runtime import wrap_wine_cmd
+
+    with patch("mt5_tester_runtime._is_windows", return_value=False):
+        wrapped = wrap_wine_cmd(
+            [
+                "/opt/mt5/terminal64.exe",
+                "/config:/data/mt5/config/job.ini",
+                "/compile:/data/mt5/MQL5/Experts/YourExpert.mq5",
+            ]
+        )
+    assert wrapped[0] == "wine"
+    assert wrapped[1] == "/opt/mt5/terminal64.exe"
+    assert wrapped[2] == r"/config:Z:\data\mt5\config\job.ini"
+    assert wrapped[3] == r"/compile:Z:\data\mt5\MQL5\Experts\YourExpert.mq5"
+
+
+def test_wrap_wine_cmd_noop_on_windows() -> None:
+    from mt5_tester_runtime import wrap_wine_cmd
+
+    cmd = [r"C:\MT5\terminal64.exe", r"/config:C:\tmp\job.ini"]
+    with patch("mt5_tester_runtime._is_windows", return_value=True):
+        assert wrap_wine_cmd(cmd) == cmd
+
+
+def test_ensure_portable_flag_inserts_once() -> None:
+    from mt5_tester_runtime import ensure_portable_flag
+
+    assert ensure_portable_flag(["terminal64.exe", "/config:x"]) == [
+        "terminal64.exe",
+        "/portable",
+        "/config:x",
+    ]
+    assert ensure_portable_flag(["terminal64.exe", "/portable", "/config:x"]) == [
+        "terminal64.exe",
+        "/portable",
+        "/config:x",
+    ]
+
+
+def test_listening_pids_from_ss_parses_users_annotation() -> None:
+    from mt5_tester_runtime import listening_pids_from_ss, listening_pids_from_ss_ports
+
+    output = (
+        "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+        'LISTEN 0 128 127.0.0.1:3000 0.0.0.0:* users:(("metatester64.e",pid=20352,fd=10))\n'
+        "LISTEN 0 128 127.0.0.1:3015 0.0.0.0:* users:((\"terminal64.exe\",pid=111,fd=4))\n"
+        "LISTEN 0 128 *:30000 *:* users:((\"node\",pid=999,fd=12))\n"
+    )
+    assert listening_pids_from_ss(output, 3000) == [20352]
+    by_port = listening_pids_from_ss_ports(output, {3000, 3015, 30000})
+    assert by_port[3000] == [20352]
+    assert by_port[3015] == [111]
+    assert by_port[30000] == [999]
+
+
+def test_listening_pids_from_ss_handles_ipv6_and_star() -> None:
+    from mt5_tester_runtime import listening_pids_from_ss
+
+    output = (
+        'LISTEN 0 128 *:3000 *:* users:(("metatester64.e",pid=42,fd=8))\n'
+        "LISTEN 0 128 [::]:3001 [::]:* users:((\"wine\",pid=43,fd=9))\n"
+    )
+    assert listening_pids_from_ss(output, 3000) == [42]
+    assert listening_pids_from_ss(output, 3001) == [43]
+
+
+def test_image_from_cmdline_uses_argv0_basename_only() -> None:
+    from mt5_tester_runtime import image_from_cmdline
+
+    # Python mentioning terminal64.exe in args must resolve to python3, not terminal.
+    python_cmd = b"python3\x00mt5_batch_optimize.py\x00--terminal\x00/data/mt5/terminal64.exe\x00"
+    assert image_from_cmdline(python_cmd) == "python3"
+
+    wine_cmd = b"Z:\\data\\mt5\\terminal64.exe\x00/portable\x00/config:Z:\\tmp\\job.ini\x00"
+    assert image_from_cmdline(wine_cmd) == "terminal64.exe"
+
+    posix_cmd = b"/opt/mt5/metatester64.exe\x00"
+    assert image_from_cmdline(posix_cmd) == "metatester64.exe"
+
+    assert image_from_cmdline(b"") is None
+
+
+def test_is_mt5_image_accepts_wine_truncated_names() -> None:
+    from mt5_tester_runtime import _is_mt5_image
+
+    assert _is_mt5_image("terminal64.exe") is True
+    assert _is_mt5_image("metatester64.exe") is True
+    assert _is_mt5_image("metatester64.e") is True
+    assert _is_mt5_image("node") is False
+    assert _is_mt5_image("python3") is False
+    assert _is_mt5_image(None) is False
+
+
+def test_assert_local_tester_port_free_allows_truncated_metatester() -> None:
+    from mt5_tester_runtime import assert_local_tester_port_free
+
+    with patch(
+        "mt5_tester_runtime._listener_images_on_port",
+        return_value=["metatester64.e"],
+    ):
+        assert_local_tester_port_free()  # must not raise
+
+    with patch(
+        "mt5_tester_runtime._listener_images_on_port",
+        return_value=["node"],
+    ):
+        try:
+            assert_local_tester_port_free()
+        except RuntimeError as exc:
+            assert "node" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError for foreign listener")

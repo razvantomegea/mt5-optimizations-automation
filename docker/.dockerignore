@@ -1,0 +1,3 @@
+# Not used when building from monorepo root — see repo-root .dockerignore
+# fragment documented in Dockerfile. Kept for `docker build` from this folder.
+*

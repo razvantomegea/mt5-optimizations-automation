@@ -1,4 +1,4 @@
-"""Unit tests for Skip Robustness gate helpers."""
+"""Unit tests for Robustness Check gate helpers."""
 
 from __future__ import annotations
 
@@ -7,40 +7,40 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mt5_skip_robustness import (
+from mt5_robustness_check import (
     EXPECTED_SKIP_COMBINATIONS,
     EXIT_INCOMPLETE,
     SUMMARY_CSV_FIELDNAMES,
     _write_csv_rows,
-    apply_skip_robustness_outcome,
-    evaluate_skip_robustness_gate,
+    apply_robustness_check_outcome,
+    evaluate_robustness_check_gate,
     load_optimization_equity_dds,
     select_auto_stress_survivors,
-    skip_robustness_ceiling,
+    robustness_check_ceiling,
 )
 from mt5_stable_result_id import stable_result_id
 
 
 def test_ceiling_adds_one_pp() -> None:
-    assert skip_robustness_ceiling(11.4) == 12.4
+    assert robustness_check_ceiling(11.4) == 12.4
 
 
 def test_gate_passes_when_all_under_ceiling() -> None:
     dds = [10.0] * EXPECTED_SKIP_COMBINATIONS
-    gate = evaluate_skip_robustness_gate(combo_equity_dds=dds, baseline_dd_pct=11.0)
+    gate = evaluate_robustness_check_gate(combo_equity_dds=dds, baseline_dd_pct=11.0)
     assert gate.passed
     assert gate.reject_reason == ""
 
 
 def test_gate_fails_when_one_over_ceiling() -> None:
     dds = [10.0] * (EXPECTED_SKIP_COMBINATIONS - 1) + [12.5]
-    gate = evaluate_skip_robustness_gate(combo_equity_dds=dds, baseline_dd_pct=11.0)
+    gate = evaluate_robustness_check_gate(combo_equity_dds=dds, baseline_dd_pct=11.0)
     assert not gate.passed
     assert gate.reject_reason == "robustness_failed"
 
 
 def test_gate_fails_when_too_few_combos() -> None:
-    gate = evaluate_skip_robustness_gate(
+    gate = evaluate_robustness_check_gate(
         combo_equity_dds=[1.0] * 10,
         baseline_dd_pct=11.0,
     )
@@ -66,18 +66,18 @@ def test_select_auto_top_five() -> None:
 
 
 def test_apply_outcome_fail_clears_keep() -> None:
-    gate = evaluate_skip_robustness_gate(
+    gate = evaluate_robustness_check_gate(
         combo_equity_dds=[20.0] * EXPECTED_SKIP_COMBINATIONS,
         baseline_dd_pct=11.0,
     )
-    updated = apply_skip_robustness_outcome(
+    updated = apply_robustness_check_outcome(
         {"keep": True, "validation_pass": True, "reject_reason": ""},
         gate,
     )
     assert updated["keep"] is False
     assert updated["validation_pass"] is False
     assert "robustness_failed" in updated["reject_reason"]
-    assert updated["skip_robustness_run"] is True
+    assert updated["robustness_check_run"] is True
 
 
 def test_write_csv_rows_empty_writes_header(tmp_path: Path) -> None:
@@ -96,11 +96,11 @@ def test_load_optimization_equity_dds_requires_equity_column(
     mapping = MagicMock()
     mapping.equity_dd = None
     monkeypatch.setattr(
-        "mt5_skip_robustness.worksheet_rows",
+        "mt5_robustness_check.worksheet_rows",
         lambda _path: ("t", ["Pass"], [{}]),
     )
     monkeypatch.setattr(
-        "mt5_skip_robustness.resolve_column_mapping",
+        "mt5_robustness_check.resolve_column_mapping",
         lambda _headers, _overrides: mapping,
     )
     with pytest.raises(RuntimeError, match="Equity DD column unresolved"):
@@ -118,7 +118,7 @@ def test_stable_result_id_matches_ts_fixture() -> None:
 def test_unfavorite_survivor_set_deletes_favorites_without_touching_best(
     tmp_path: Path,
 ) -> None:
-    from mt5_skip_robustness import unfavorite_survivor_set
+    from mt5_robustness_check import unfavorite_survivor_set
 
     favorites_dir = tmp_path / "Favorites"
     best_dir = tmp_path / "Best"

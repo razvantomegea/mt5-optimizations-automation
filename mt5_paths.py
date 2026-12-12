@@ -9,15 +9,26 @@ from mt5_workspace import PACKAGE_ROOT
 
 DEFAULT_BEST_DIR = PACKAGE_ROOT / "reports" / "Best"
 DEFAULT_FAVORITES_DIR = PACKAGE_ROOT / "reports" / "Favorites"
-DEFAULT_SET_FILES_DIR = PACKAGE_ROOT / "SetFiles"
-# packages/mt5-optimizations-automation → ../../EAs/SetFiles
+DEFAULT_OPTIMIZER_ROOT = (
+    Path(r"C:\PositionRelay\optimizer")
+    if os.name == "nt"
+    else Path.home() / "PositionRelay" / "optimizer"
+)
+# packages/position-relay-portfolio-optimizer → ../../EAs/SetFiles
 EAS_SET_FILES_DIR = PACKAGE_ROOT.parent.parent / "EAs" / "SetFiles"
 
 # Prefer env / first existing install; FTMO listed first for PositionRelay operators.
+# Linux Wine sandbox (docker/) uses the portable install under /opt/mt5.
 _TERMINAL_CANDIDATES = (
     Path(r"C:\Program Files\MetaTrader FTMO\terminal64.exe"),
     Path(r"C:\Program Files\MetaTrader 5\terminal64.exe"),
+    Path("/opt/mt5/terminal64.exe"),
 )
+
+
+def mt5_portable_from_env() -> bool:
+    """True when ``MT5_PORTABLE`` is set to a truthy value (Wine sandbox / portable)."""
+    return os.environ.get("MT5_PORTABLE", "").strip().lower() in {"1", "true", "yes"}
 
 
 def _dir_has_set_files(path: Path) -> bool:
@@ -26,11 +37,17 @@ def _dir_has_set_files(path: Path) -> bool:
     return next(path.rglob("*.set"), None) is not None
 
 
+def _host_set_files_dir() -> Path:
+    root = os.environ.get("POSITIONRELAY_OPTIMIZER_DIR", "").strip()
+    return (Path(root).expanduser() if root else DEFAULT_OPTIMIZER_ROOT) / "SetFiles"
+
+
 def resolve_set_dir(*, required: bool = False) -> Path | None:
     """Return the MT5 optimization .set directory.
 
-    Priority: ``MT5_SET_DIR`` env → package ``SetFiles/`` (if it has ``.set`` files)
-    → ``../../EAs/SetFiles``. Pass ``--validate-set-dir`` when using a custom path.
+    Priority: ``MT5_SET_DIR`` env → optimizer host ``SetFiles/`` (if populated)
+    → ``../../EAs/SetFiles`` for monorepo operators. The package-local copy is
+    no longer used. Pass ``--validate-set-dir`` for a custom path.
     """
     env = os.environ.get("MT5_SET_DIR", "").strip()
     if env:
@@ -39,8 +56,9 @@ def resolve_set_dir(*, required: bool = False) -> Path | None:
             raise FileNotFoundError(f"MT5 set directory not found: {path}")
         return path
 
-    if _dir_has_set_files(DEFAULT_SET_FILES_DIR):
-        return DEFAULT_SET_FILES_DIR
+    host_set_files_dir = _host_set_files_dir()
+    if _dir_has_set_files(host_set_files_dir):
+        return host_set_files_dir.resolve()
 
     if _dir_has_set_files(EAS_SET_FILES_DIR):
         return EAS_SET_FILES_DIR.resolve()
@@ -48,7 +66,7 @@ def resolve_set_dir(*, required: bool = False) -> Path | None:
     if required:
         raise FileNotFoundError(
             "MT5 set directory is required. Pass --validate-set-dir or set MT5_SET_DIR "
-            "(or add .set grids under ./SetFiles or ../../EAs/SetFiles)."
+            "(or run pnpm setfiles:sync from the repo root)."
         )
     return None
 

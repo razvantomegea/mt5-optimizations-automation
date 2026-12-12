@@ -29,7 +29,7 @@ def clear_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
-        ({}, "https://ea-sync-production.up.railway.app"),
+        ({}, "https://positionrelay.com"),
         ({"POSITIONRELAY_API_BASE_URL": "https://a.example/"}, "https://a.example"),
         ({"TRADEECHO_API_BASE_URL": "https://legacy.example/"}, "https://legacy.example"),
         (

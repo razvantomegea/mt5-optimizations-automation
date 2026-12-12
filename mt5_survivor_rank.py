@@ -1,4 +1,4 @@
-"""Survivor ranking helpers shared by validate and Skip Robustness."""
+"""Survivor ranking helpers shared by validate and Robustness Check."""
 
 from __future__ import annotations
 

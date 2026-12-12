@@ -11,8 +11,8 @@ from typing import NoReturn
 
 from mt5_env import load_repo_env
 
-# Same origin as shipped MT5 EAs. Cloudflare on positionrelay.com 1010s Python-urllib.
-DEFAULT_POSITIONRELAY_API_BASE_URL = "https://ea-sync-production.up.railway.app"
+# Same origin as shipped MT5 EAs (Vercel apex). Override with POSITIONRELAY_API_BASE_URL.
+DEFAULT_POSITIONRELAY_API_BASE_URL = "https://positionrelay.com"
 OPTIMIZER_USER_AGENT = "PositionRelay-Optimizer/1.0"
 _TRUTHY_ENV = {"1", "true", "yes"}
 

@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -30,10 +31,203 @@ _ALLOWED_ON_TESTER_PORT = frozenset({"metatester64.exe", "terminal64.exe"})
 SW_SHOWMAXIMIZED = 3
 
 _managed_terminal: subprocess.Popen[Any] | None = None
+_WINE_DRIVE_Z = "Z:"
+_SS_PID_PATTERN = re.compile(r"pid=(\d+)", re.IGNORECASE)
+_SS_USERS_PATTERN = re.compile(r'users:\(\("([^"]+)",pid=(\d+)', re.IGNORECASE)
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def to_wine_path(path: Path | str) -> str:
+    """Map a host path to a Wine ``Z:\\…`` path (default drive mapping).
+
+    Pure helper for unit tests; does not invoke ``winepath``. Absolute Windows
+    paths (``C:\\…``) are returned unchanged with backslashes. POSIX absolute
+    paths are string-mapped (never through ``Path``) so Windows hosts can unit
+    test Linux sandbox path translation without ``/opt`` becoming ``C:\\opt``.
+    """
+    text = str(path).strip()
+    if not text:
+        return _WINE_DRIVE_Z + "\\"
+    if re.match(r"^[A-Za-z]:[\\/]", text):
+        return text.replace("/", "\\")
+    if text.upper().startswith("Z:"):
+        return text.replace("/", "\\")
+    # POSIX absolute (including paths written with backslashes in tests).
+    if text.startswith("/") or text.startswith("\\"):
+        posix = text.replace("\\", "/")
+        while "//" in posix:
+            posix = posix.replace("//", "/")
+        return _WINE_DRIVE_Z + posix.replace("/", "\\")
+    resolved = Path(text).expanduser().resolve()
+    posix = resolved.as_posix()
+    if not posix.startswith("/"):
+        posix = "/" + posix
+    return _WINE_DRIVE_Z + posix.replace("/", "\\")
+
+
+def wrap_wine_cmd(cmd: list[str]) -> list[str]:
+    """Prefix ``wine`` and translate ``/config:`` / ``/compile:`` / ``/log:`` paths.
+
+    No-op on Windows. On Linux, leaves already-wine-wrapped commands alone.
+    The executable path stays a host path (Wine opens it directly).
+    """
+    if _is_windows() or not cmd:
+        return list(cmd)
+    out = list(cmd)
+    first_name = out[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if first_name in {"wine", "wine64", "wine-stable"}:
+        return out
+    translated: list[str] = []
+    for arg in out:
+        lower = arg.lower()
+        matched = False
+        for prefix in ("/config:", "/compile:", "/log:", "/include:"):
+            if lower.startswith(prefix):
+                raw = arg[len(prefix) :].strip().strip('"')
+                arg = f"{arg[: len(prefix)]}{to_wine_path(raw)}"
+                matched = True
+                break
+        translated.append(arg if matched else arg)
+    return ["wine", *translated]
+
+
+def listening_pids_from_ss(output: str, port: int) -> list[int]:
+    """Parse PIDs listening on ``port`` from ``ss -ltnp`` output."""
+    return listening_pids_from_ss_ports(output, {port}).get(port, [])
+
+
+def listening_pids_from_ss_ports(
+    output: str,
+    ports: set[int] | frozenset[int],
+) -> dict[int, list[int]]:
+    """Parse LISTEN PIDs for each port in ``ports`` from ``ss -ltnp`` output.
+
+    Handles both ``127.0.0.1:3000`` and ``*:3000`` / ``[::]:3000`` local addresses,
+    and optional ``users:(("name",pid=N,fd=M))`` process annotations.
+    """
+    by_port: dict[int, list[int]] = {port: [] for port in ports}
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or "LISTEN" not in line.upper():
+            continue
+        local_port: int | None = None
+        # Prefer the first host:port token after the state columns.
+        for token in line.split():
+            parsed = _local_addr_port(token)
+            if parsed is not None:
+                local_port = parsed
+                break
+        if local_port is None or local_port not in by_port:
+            continue
+        pids: list[int] = []
+        users = _SS_USERS_PATTERN.search(line)
+        if users:
+            pids.append(int(users.group(2)))
+        else:
+            for match in _SS_PID_PATTERN.finditer(line):
+                pids.append(int(match.group(1)))
+        for pid in pids:
+            if pid not in by_port[local_port]:
+                by_port[local_port].append(pid)
+    return by_port
+
+
+def image_from_cmdline(raw: bytes) -> str | None:
+    """Return the basename of argv[0] from a ``/proc/.../cmdline`` blob.
+
+    Matches the Wine *executable*, never a Python process whose arguments
+    merely mention ``terminal64.exe`` / ``metatester64.exe``.
+    """
+    if not raw:
+        return None
+    # cmdline is NUL-separated; argv[0] is the first segment.
+    argv0 = raw.split(b"\x00", 1)[0]
+    if not argv0:
+        return None
+    text = argv0.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    # Wine may use ``Z:\…\terminal64.exe`` or ``/opt/…/terminal64.exe``.
+    name = text.replace("\\", "/").rsplit("/", 1)[-1]
+    return name or None
+
+
+def _linux_pids_for_image(image_name: str) -> list[int]:
+    """Return PIDs whose argv[0] basename equals ``image_name`` (case-insensitive)."""
+    needle = image_name.lower()
+    pids: list[int] = []
+    try:
+        proc_root = Path("/proc")
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        cmdline = entry / "cmdline"
+        try:
+            raw = cmdline.read_bytes()
+        except OSError:
+            continue
+        image = image_from_cmdline(raw)
+        if image is None or image.lower() != needle:
+            continue
+        pid = int(name)
+        if pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def _is_mt5_image(name: str | None) -> bool:
+    """True for terminal/tester image names, including Wine-truncated ``metatester64.e``."""
+    if not name:
+        return False
+    image_l = name.lower()
+    if image_l in _ALLOWED_ON_TESTER_PORT:
+        return True
+    return any(
+        image_l.startswith(allowed.removesuffix(".exe"))
+        for allowed in _ALLOWED_ON_TESTER_PORT
+    )
+
+
+def _linux_rss_mb_for_image(image_name: str) -> float:
+    total_kb = 0
+    found = False
+    for pid in _linux_pids_for_image(image_name):
+        status = Path(f"/proc/{pid}/status")
+        if not status.is_file():
+            continue
+        try:
+            text = status.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise RuntimeError("Cannot monitor MT5 tester memory") from error
+        for line in text.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) < 2:
+                    raise RuntimeError("Cannot parse MT5 tester memory usage")
+                total_kb += int(parts[1])
+                found = True
+                break
+    if not found and _linux_pids_for_image(image_name):
+        raise RuntimeError("Cannot parse MT5 tester memory usage")
+    return total_kb / 1024.0
 
 
 def mt5_tester_memory_mb() -> float:
     """Working set of local MT5 tester agents; fail closed if it cannot be read."""
+    if not _is_windows():
+        try:
+            return _linux_rss_mb_for_image(_TESTER_AGENT_IMAGE)
+        except RuntimeError:
+            raise
+        except OSError as error:
+            raise RuntimeError("Cannot monitor MT5 tester memory") from error
     try:
         result = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq metatester64.exe", "/FO", "CSV", "/NH"],
@@ -100,6 +294,134 @@ _STARTUP_INI_KEYS = (
     "ExpertParameters",
     "ShutdownTerminal",
 )
+_COMMON_INI_KEYS = (
+    "Login",
+    "Password",
+    "Server",
+    "ProxyEnable",
+    "KeepPrivate",
+    "NewsEnable",
+)
+
+# Docker entrypoint writes this before unsetting MT5_PASSWORD from the worker env.
+DEFAULT_COMMON_AUTH_INI = Path("/dev/shm/mt5_common_auth.ini")
+TESTER_RAM_DIR = Path("/dev/shm")
+
+
+def resolve_tester_common_auth() -> dict[str, str] | None:
+    """Credentials for a ``[Common]`` block alongside ``[Tester]``.
+
+    Wine/portable MT5 ignores ``[Tester] Login=`` unless the same ``/config``
+    also authorizes the account via ``[Common] Login/Password/Server``. Prefer
+    the memory-backed ini from the Docker entrypoint; fall back to ``MT5_*``
+    env (native workers or ``docker exec``).
+    """
+    shm = Path(
+        os.environ.get("MT5_COMMON_AUTH_INI", str(DEFAULT_COMMON_AUTH_INI))
+    )
+    if shm.is_file():
+        parsed = _parse_common_auth_ini(shm)
+        if parsed is not None:
+            return parsed
+    login = os.environ.get("MT5_LOGIN", "").strip()
+    password = os.environ.get("MT5_PASSWORD", "").strip()
+    server = os.environ.get("MT5_SERVER", "").strip()
+    if not (login and password and server):
+        return None
+    return {
+        "Login": login,
+        "Password": password,
+        "Server": server,
+        "ProxyEnable": "0",
+        "KeepPrivate": "1",
+        "NewsEnable": "0",
+    }
+
+
+def _parse_common_auth_ini(path: Path) -> dict[str, str] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    values: dict[str, str] = {}
+    in_common = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_common = line[1:-1].strip().lower() == "common"
+            continue
+        if not in_common or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key in _COMMON_INI_KEYS:
+            values[key] = value.strip()
+    login = values.get("Login", "").strip()
+    password = values.get("Password", "").strip()
+    server = values.get("Server", "").strip()
+    if not (login and password and server):
+        return None
+    return {
+        "Login": login,
+        "Password": password,
+        "Server": server,
+        "ProxyEnable": values.get("ProxyEnable", "0") or "0",
+        "KeepPrivate": values.get("KeepPrivate", "1") or "1",
+        "NewsEnable": values.get("NewsEnable", "0") or "0",
+    }
+
+
+def scrub_ini_secrets(path: Path) -> None:
+    """Remove ``Password=`` lines from a persisted native tester ini after exit."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    scrubbed = "\n".join(
+        line for line in text.splitlines() if not line.startswith("Password=")
+    )
+    if scrubbed != text.rstrip("\n"):
+        path.write_text(scrubbed + "\n", encoding="utf-8")
+
+
+def prepare_tester_ini(
+    path: Path, cfg: dict[str, Any], *, common: dict[str, Any] | None = None
+) -> Path:
+    """Write a diagnostic ini and return the path MT5 should actually launch.
+
+    Under Wine, keep the authenticated copy in /dev/shm until MT5 exits. The
+    persisted job ini never contains Password=, even if the worker is killed.
+    Native Windows keeps its existing write-then-scrub behavior.
+    """
+    if common and not _is_windows():
+        if not TESTER_RAM_DIR.is_dir():
+            raise RuntimeError(f"Memory-backed tester config directory missing: {TESTER_RAM_DIR}")
+        public_common = {key: value for key, value in common.items() if key != "Password"}
+        write_ini(path, cfg, common=public_common)
+        fd, temp_name = tempfile.mkstemp(
+            prefix="mt5-tester-", suffix=".ini", dir=TESTER_RAM_DIR
+        )
+        os.close(fd)
+        launch_path = Path(temp_name)
+        try:
+            write_ini(launch_path, cfg, common=common)
+        except BaseException:
+            launch_path.unlink(missing_ok=True)
+            raise
+        return launch_path
+    write_ini(path, cfg, common=common)
+    return path
+
+
+def cleanup_tester_ini(path: Path, launch_path: Path) -> None:
+    """Remove the launch copy and scrub a native Windows diagnostic ini."""
+    try:
+        if launch_path != path:
+            launch_path.unlink(missing_ok=True)
+    finally:
+        scrub_ini_secrets(path)
 
 
 def write_ini(
@@ -107,15 +429,26 @@ def write_ini(
     cfg: dict[str, Any],
     *,
     startup: dict[str, Any] | None = None,
+    common: dict[str, Any] | None = None,
 ) -> None:
     """Write a terminal ``/config`` ini.
 
-    When ``startup`` is ``None``, output is a ``[Tester]`` section only (legacy
-    byte-identical). When ``startup`` is set and ``cfg`` is empty, only
-    ``[StartUp]`` is written (script prefetch launches). Both may be present.
+    When ``startup`` is ``None`` and ``common`` is ``None``, output is a
+    ``[Tester]`` section only (legacy byte-identical). When ``startup`` is set
+    and ``cfg`` is empty, only ``[StartUp]`` is written (script prefetch
+    launches). ``common`` adds a leading ``[Common]`` block (broker auth for
+    Strategy Tester under Wine).
     """
     lines: list[str] = []
+    if common:
+        lines.append("[Common]")
+        for key in _COMMON_INI_KEYS:
+            value = common.get(key)
+            if value not in (None, ""):
+                lines.append(f"{key}={value}")
     if startup is None or cfg:
+        if lines:
+            lines.append("")
         lines.append("[Tester]")
         for key in _TESTER_INI_KEYS:
             value = cfg.get(key)
@@ -140,8 +473,11 @@ def compile_mql5(*, source_path: Path, editor: Path, log_path: Path) -> Path:
     if not editor.is_file():
         raise FileNotFoundError(f"MetaEditor not found beside terminal: {editor}")
     started_at = time.time()
+    compile_cmd = wrap_wine_cmd(
+        [str(editor), f"/compile:{source_path}", f"/log:{log_path}"]
+    )
     subprocess.run(
-        [str(editor), f"/compile:{source_path}", f"/log:{log_path}"],
+        compile_cmd,
         cwd=str(editor.parent),
         timeout=180,
         check=False,
@@ -163,8 +499,8 @@ def compile_mql5(*, source_path: Path, editor: Path, log_path: Path) -> Path:
 
 
 def _image_running(image_name: str) -> bool:
-    if sys.platform != "win32":
-        return False
+    if not _is_windows():
+        return bool(_linux_pids_for_image(image_name))
     result = subprocess.run(
         ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
         capture_output=True,
@@ -183,7 +519,11 @@ def _tester_stack_running() -> bool:
 
 
 def _taskkill_image(image_name: str) -> None:
-    if sys.platform != "win32":
+    if not _is_windows():
+        # Kill only PIDs whose argv[0] is the image — never ``pkill -f``, which
+        # would also match a Python process whose arguments mention the path.
+        for pid in _linux_pids_for_image(image_name):
+            _taskkill_pid(pid)
         return
     subprocess.run(
         ["taskkill", "/IM", image_name, "/F"],
@@ -194,7 +534,13 @@ def _taskkill_image(image_name: str) -> None:
 
 
 def _taskkill_pid(pid: int) -> None:
-    if sys.platform != "win32" or pid <= 0:
+    if pid <= 0:
+        return
+    if not _is_windows():
+        try:
+            os.kill(pid, 9)
+        except (OSError, ProcessLookupError):
+            pass
         return
     subprocess.run(
         ["taskkill", "/PID", str(pid), "/F"],
@@ -256,7 +602,32 @@ def _local_addr_port(addr: str) -> int | None:
 
 
 def _image_name_for_pid(pid: int) -> str | None:
-    if sys.platform != "win32" or pid <= 0:
+    if pid <= 0:
+        return None
+    if not _is_windows():
+        cmdline = Path(f"/proc/{pid}/cmdline")
+        if cmdline.is_file():
+            try:
+                raw = cmdline.read_bytes()
+            except OSError:
+                raw = b""
+            image = image_from_cmdline(raw)
+            if image:
+                # Normalize known MT5 images to the canonical names used elsewhere.
+                lower = image.lower()
+                for known in (_TERMINAL_IMAGE, _TESTER_AGENT_IMAGE):
+                    if lower == known.lower() or lower.startswith(
+                        known.removesuffix(".exe").lower()
+                    ):
+                        return known
+                return image
+        comm = Path(f"/proc/{pid}/comm")
+        if comm.is_file():
+            try:
+                name = comm.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return None
+            return name or None
         return None
     result = subprocess.run(
         ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
@@ -272,16 +643,8 @@ def _image_name_for_pid(pid: int) -> str | None:
 
 
 def _listener_images_on_port(port: int) -> list[str]:
-    if sys.platform != "win32":
-        return []
-    result = subprocess.run(
-        ["netstat", "-ano", "-p", "TCP"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     names: list[str] = []
-    for pid in listening_pids_from_netstat(result.stdout or "", port):
+    for pid in _listener_pids_on_tester_ports().get(port, []):
         image = _image_name_for_pid(pid)
         if image:
             names.append(image)
@@ -289,18 +652,25 @@ def _listener_images_on_port(port: int) -> list[str]:
 
 
 def _listener_pids_on_tester_ports() -> dict[int, list[int]]:
-    if sys.platform != "win32":
-        return {}
+    ports = set(local_tester_agent_ports())
+    if not _is_windows():
+        try:
+            result = subprocess.run(
+                ["ss", "-ltnp"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return {port: [] for port in ports}
+        return listening_pids_from_ss_ports(result.stdout or "", ports)
     result = subprocess.run(
         ["netstat", "-ano", "-p", "TCP"],
         capture_output=True,
         text=True,
         check=False,
     )
-    return listening_pids_from_netstat_ports(
-        result.stdout or "",
-        set(local_tester_agent_ports()),
-    )
+    return listening_pids_from_netstat_ports(result.stdout or "", ports)
 
 
 def reap_mt5_listeners_on_tester_ports() -> list[int]:
@@ -310,15 +680,13 @@ def reap_mt5_listeners_on_tester_ports() -> list[int]:
     alone — preflight uses ``reap_foreign_listeners_on_local_tester_port`` before
     ``assert_local_tester_port_free``.
     """
-    if sys.platform != "win32":
-        return []
     killed: list[int] = []
     for _port, pids in _listener_pids_on_tester_ports().items():
         for pid in pids:
             if pid in killed:
                 continue
             image = _image_name_for_pid(pid)
-            if image is None or image.lower() not in _ALLOWED_ON_TESTER_PORT:
+            if not _is_mt5_image(image):
                 continue
             _taskkill_pid(pid)
             killed.append(pid)
@@ -329,10 +697,8 @@ def reap_foreign_listeners_on_local_tester_port() -> list[int]:
     """Kill non-MT5 PIDs LISTENING on localhost:3000 so local agents can bind.
 
     Targets only ``LOCAL_TESTER_AGENT_PORT`` (not 3001-3015). Kills by PID from
-    netstat — never ``taskkill /IM`` — so unrelated ``node.exe`` processes survive.
+    netstat/ss — never image-wide kill — so unrelated processes survive.
     """
-    if sys.platform != "win32":
-        return []
     killed: list[int] = []
     for pid in _listener_pids_on_tester_ports().get(LOCAL_TESTER_AGENT_PORT, []):
         if pid in killed:
@@ -341,7 +707,7 @@ def reap_foreign_listeners_on_local_tester_port() -> list[int]:
         # Unresolved identity: leave the listener alone (fail closed).
         if image is None:
             continue
-        if image.lower() in _ALLOWED_ON_TESTER_PORT:
+        if _is_mt5_image(image):
             continue
         _taskkill_pid(pid)
         killed.append(pid)
@@ -366,9 +732,7 @@ def free_local_tester_ports() -> list[int]:
 def assert_local_tester_port_free() -> None:
     """Fail if a non-MT5 process owns the local tester agent port (default 3000)."""
     images = _listener_images_on_port(LOCAL_TESTER_AGENT_PORT)
-    foreign = sorted(
-        {name for name in images if name.lower() not in _ALLOWED_ON_TESTER_PORT}
-    )
+    foreign = sorted({name for name in images if not _is_mt5_image(name)})
     if not foreign:
         return
     listed = ", ".join(foreign)
@@ -388,11 +752,23 @@ def _wait_until_image_exits(image_name: str, *, timeout_seconds: float) -> None:
         time.sleep(_TERMINAL_EXIT_POLL_SEC)
 
 
+def mt5_tester_images_running() -> list[str]:
+    """Return canonical MT5 image names that still have live processes."""
+    running: list[str] = []
+    for image in (_TERMINAL_IMAGE, _TESTER_AGENT_IMAGE):
+        if _image_running(image):
+            running.append(image)
+    return running
+
+
 def force_kill_terminal64() -> None:
     """Force-kill terminal64 and leftover local tester agents.
 
     Local agents listen on 127.0.0.1:3000+. Stop/timeout recovery must free
     that port so the next tester launch (or ``pnpm dev``) can bind it.
+
+    Does not shut down ``wineserver`` — that belongs on the dashboard Stop
+    path only, so mid-batch job recovery can keep the Wine prefix warm.
     """
     # Terminal first so it cannot respawn agents; then leftover testers.
     _taskkill_image(_TERMINAL_IMAGE)
@@ -520,23 +896,42 @@ def _maximize_and_focus_windows_for_pid(
         time.sleep(delay_sec)
 
 
+def ensure_portable_flag(cmd: list[str]) -> list[str]:
+    """Ensure ``/portable`` is present once (required under Wine for [Tester] ini)."""
+    if any(arg.lower() == "/portable" for arg in cmd):
+        return list(cmd)
+    # Insert after the executable so Wine/MT5 sees it before /config.
+    if not cmd:
+        return ["/portable"]
+    return [cmd[0], "/portable", *cmd[1:]]
+
+
 def start_terminal(
     cmd: list[str],
     *,
     cwd: str | Path,
 ) -> subprocess.Popen[Any]:
-    """Launch terminal64 maximized and focused after ensuring no unmanaged instance."""
+    """Launch terminal64 maximized and focused after ensuring no unmanaged instance.
+
+    On Linux, wraps the command with ``wine``, translates ``/config:`` paths to
+    Wine ``Z:\\…`` form, and adds ``/portable`` so MT5 honors the ``[Tester]``
+    section. Window focus is skipped (Xvfb has no operator desktop).
+    """
     global _managed_terminal
     ensure_terminal_available()
+    launch_cmd = list(cmd)
+    if not _is_windows():
+        launch_cmd = wrap_wine_cmd(ensure_portable_flag(launch_cmd))
     popen_kwargs: dict[str, Any] = {"cwd": str(cwd)}
-    if sys.platform == "win32":
+    if _is_windows():
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = SW_SHOWMAXIMIZED
         popen_kwargs["startupinfo"] = startupinfo
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = subprocess.Popen(launch_cmd, **popen_kwargs)
     _managed_terminal = proc
-    _maximize_and_focus_windows_for_pid(proc.pid)
+    if _is_windows():
+        _maximize_and_focus_windows_for_pid(proc.pid)
     return proc
 
 
