@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import re
 import sys
 import uuid
 from dataclasses import asdict, is_dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -297,6 +298,68 @@ class NoopReporter:
 
     def __getattr__(self, _name: str) -> Any:
         return lambda *args, **kwargs: None
+
+
+class TimingsCsvReporter:
+    """Appends each job phase change to a local CSV, then forwards to the wrapped reporter."""
+
+    _HEADER = ("job_index", "phase", "status", "elapsed_ms", "recorded_at_utc")
+
+    def __init__(self, inner: Any, path: Path) -> None:
+        self._inner = inner
+        self._path = path
+        self._disabled = False
+
+    def workload_progress(
+        self,
+        *,
+        job_index: int,
+        sequence: int,
+        status: str,
+        phase: str | None,
+        elapsed_ms: int,
+        context_key: str | None,
+    ) -> None:
+        try:
+            if not self._disabled:
+                self._append(
+                    (
+                        job_index,
+                        phase or "",
+                        status,
+                        elapsed_ms,
+                        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    )
+                )
+        except OSError as exc:
+            self._disabled = True
+            print(f"WARNING: timings CSV disabled: {exc}", file=sys.stderr)
+        finally:
+            self._forward(
+                job_index=job_index,
+                sequence=sequence,
+                status=status,
+                phase=phase,
+                elapsed_ms=elapsed_ms,
+                context_key=context_key,
+            )
+
+    def _forward(self, **kwargs: Any) -> None:
+        report = getattr(self._inner, "workload_progress", None)
+        if callable(report):
+            report(**kwargs)
+
+    def _append(self, row: tuple[Any, ...]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not self._path.exists() or self._path.stat().st_size == 0
+        with self._path.open("a", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            if new_file:
+                writer.writerow(self._HEADER)
+            writer.writerow(row)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class OptimizationApiReporter:

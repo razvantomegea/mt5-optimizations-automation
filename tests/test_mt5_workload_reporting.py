@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import mt5_batch_optimize as batch
 import mt5_portfolio_favorites as favorites
 from mt5_batch_optimize import Job, _publish_batch_workload, _run_batch_jobs
-from mt5_db_report import OptimizationApiReporter
+from mt5_db_report import OptimizationApiReporter, TimingsCsvReporter
 from mt5_heartbeat import HeartbeatHost
 from mt5_heartbeat_core import create_optimizer_heartbeat
 from mt5_position_relay_api import PositionRelayOptimizerApi
@@ -79,7 +79,6 @@ def _args(**overrides: object) -> argparse.Namespace:
         "leverage": "1:100",
         "use_local": "1",
         "use_remote": "0",
-        "use_cloud": "0",
         "visual": "0",
         "port": "",
         "expert": "EA.ex5",
@@ -722,3 +721,68 @@ def test_optimizer_env_adds_attempt_and_broker_without_replacing_run_id(monkeypa
     assert cleared["OPTIMIZATION_RUN_ID"] == RUN
     assert "POSITIONRELAY_WORKLOAD_ATTEMPT_ID" not in cleared
     assert cleared["POSITIONRELAY_WORKLOAD_BROKER_ID"] == "broker-1"
+
+
+def test_timings_csv_records_job_phases_in_order(tmp_path: Path, monkeypatch) -> None:
+    timings = tmp_path / "bench" / "timings.csv"
+    recorder = Recorder()
+    _install_terminal(monkeypatch)
+    monkeypatch.setattr(batch, "validate_job", lambda _cfg: [{"keep": False}])
+
+    wrapped = TimingsCsvReporter(recorder, timings)
+    code = _run(tmp_path, monkeypatch, wrapped, args={"no_robustness_check": True})
+
+    phases = [line.split(",")[1] for line in timings.read_text(encoding="utf-8").splitlines()[1:]]
+    assert code == 0
+    assert phases.index("optimizing") < phases.index("validating")
+    assert len(phases) == len(_progress(recorder))
+
+
+def test_mql5_cloud_flag_is_not_accepted(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(batch.sys, "argv", ["mt5_batch_optimize.py", "--use-cloud", "1"])
+    try:
+        batch.main()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("--use-cloud must be rejected")
+    assert "unrecognized arguments: --use-cloud" in capsys.readouterr().err
+
+
+def test_validate_only_records_validating_timings_per_report(tmp_path: Path, monkeypatch) -> None:
+    timings = tmp_path / "bench" / "val.csv"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    sets = tmp_path / "sets"
+    sets.mkdir()
+    xmls = [reports / "001.xml", reports / "002.xml"]
+    monkeypatch.setattr(batch, "ensure_exists", lambda *_a, **_k: None)
+    monkeypatch.setattr(batch, "resolve_mt5_data_dir", lambda **_k: tmp_path)
+    monkeypatch.setattr(batch, "discover_set_files", lambda _d: {"Classic.set": tmp_path})
+    monkeypatch.setattr(batch, "optimization_xml_paths", lambda _d: xmls)
+    monkeypatch.setattr(batch, "filter_optimization_xml_paths", lambda paths, **_k: paths)
+    monkeypatch.setattr(batch, "incomplete_forward_reports", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        batch, "_validate_job_config_from_args", lambda *_a, **_k: SimpleNamespace()
+    )
+    monkeypatch.setattr(batch, "validate_job", lambda _cfg: [{"keep": True}])
+    args = _args(
+        terminal=str(tmp_path / "terminal64.exe"),
+        mt5_data="",
+        work_dir=str(tmp_path),
+        reports_dir="reports",
+        validate_set_dir=str(sets),
+        best_dir=str(tmp_path / "Best"),
+        symbols=None,
+        timeframes=None,
+        timings_csv=str(timings),
+    )
+
+    assert batch.run_validate_only(args) == 0
+
+    rows = [line.split(",") for line in timings.read_text(encoding="utf-8").splitlines()[1:]]
+    by_job = {index: [(phase, status) for i, phase, status, *_ in rows if i == index] for index in ("1", "2")}
+    assert by_job == {
+        "1": [("", "running"), ("validating", "running"), ("validating", "succeeded")],
+        "2": [("", "running"), ("validating", "running"), ("validating", "succeeded")],
+    }

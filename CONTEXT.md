@@ -210,26 +210,4 @@ Per Permutated parameter, the count (and distinct-symbol count and percentage) o
 
 ## Flagged ambiguities
 
-- M5 means **Chart Timeframe** M5 (job period). Same-Chart-Timeframe Classic Higher Timeframe label is `TrendM5`; a longer Higher Timeframe than the chart uses `TrendM15` / `TrendH1` / `TrendH4` / `TrendD1`.
-- Docs in same change: root README + package README + validation string + constants comment (not code-only).
-- Grill closed 2026-08-02: shared understanding complete; ready for implementation plan / execute on request.
-- "Monte Carlo" in the request meant **Robustness Check Optimization** / **Robustness Check Gate** — not a stochastic simulation.
-- Baseline equity DD = **Robustness Check Baseline DD** (`realticks_equity_dd_pct`) — resolved.
-- Margin = **Robustness Check DD Margin** (+1.0 pp absolute) — resolved.
-- Winning `.set` = **No-Skip Winning Set** (`SKIP_*=0`); skip run is stress-only; main path does not permute SKIP — resolved.
-- Candidate selection = top `min(5, N)` Survivors by `validation_score` per job; **no backfill** — resolved (supersedes earlier backfill-C).
-- **Robustness Check Run Context** = scaled RISK + same from/to dates + real ticks — resolved.
-- Invoke = separate CLI/final step; status written to CSV + optimizations dashboard — resolved.
-- On fail: `passed=false` + `robustness_failed`, clear keep / `best_survivors` + Best artifact cleanup (F1); on pass: `robustness_check_pass=true` (P1); untested ranks beyond the auto top-5 unchanged (U1) — resolved.
-- Skip opt tester = complete + real ticks + no forward (Optimization=1, Model=4, ForwardMode=0) — resolved.
-- Favorites on fail = auto-unfavorite + portfolio rebuild (**Robustness Check Favorite Sync**, option A) — resolved.
-- Untested / legacy Passed = **Robustness Check Pending** (yellow); favorite-eligible; per-row **Manual Robustness Check Trigger** — resolved.
-- Invoke = **both**: auto top-5 after **each job’s** validate (option C+A chain) **and** manual button — resolved.
-- Re-run = never; actionable **Robustness check** only while Passed + robustness not run; after pass show disabled **Robust**; after fail hide — resolved.
-- Code note: validation today has no coded OHLC↔realticks 1% slack; +1.0 pp is skip-gate only.
-- Grill closed 2026-08-05: Robustness Check shared understanding complete; ready for implementation plan / execute on request.
-- **Calmar Validation Gate** grill closed 2026-08-12: shared understanding complete; ready for implementation plan / execute on request.
-  - Gate = Calmar ≥ 1 (replaces CAGR); score still multiplies Calmar; CAGR logged only.
-  - Reject/Soft Pass live token = `low_calmar`; soft-pass also accepts orphan `low_cagr` when Calmar missing.
-  - CLI = `--min-validation-calmar` default 1; remove `--min-validation-cagr`.
-  - Migration one-shot: DB + explicit CSV paths; re-gate Passed-only; compound → rewrite token only; tests+docs in same change. **Executed and script deleted on purpose (2026-08-12)** — do not restore `mt5_calmar_migrate.py`.
+Moved to [docs/decisions/2026-08-12-optimizer-engine-glossary-grills.md](../../docs/decisions/2026-08-12-optimizer-engine-glossary-grills.md).

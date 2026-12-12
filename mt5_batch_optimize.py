@@ -131,6 +131,7 @@ try:
     from mt5_db_report import (
         JobWorkloadSpan,
         NoopReporter,
+        TimingsCsvReporter,
         build_job_workload_context,
         create_reporter,
         sha256_file,
@@ -178,6 +179,10 @@ except ImportError:  # pragma: no cover - reporting is optional
     def workload_job_descriptor(**_kwargs):
         """Return no descriptor when the reporting module is unavailable."""
         return None
+
+    def TimingsCsvReporter(inner, _path):
+        """Ignore --timings-csv when the reporting module is unavailable."""
+        return inner
 
 VALID_PERIODS = {
     "M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15", "M20", "M30",
@@ -2078,8 +2083,11 @@ def run_validate_only(args: argparse.Namespace) -> int:
         print(f"Validate-only: {len(xml_paths)} report(s) in {reports_dir}")
     best_dir_initialized = (best_dir / "best_summary.csv").is_file()
     total_survivors = 0
+    timings_reporter = (
+        TimingsCsvReporter(NoopReporter(), Path(args.timings_csv)) if args.timings_csv else None
+    )
 
-    for xml_path in xml_paths:
+    for job_index, xml_path in enumerate(xml_paths, start=1):
         report_path = base_report_path(xml_path)
         if incomplete_forward_reports(report_path, forward_mode=args.forward_mode):
             print(
@@ -2087,6 +2095,16 @@ def run_validate_only(args: argparse.Namespace) -> int:
                 "(re-run optimization first)"
             )
             continue
+        span = (
+            JobWorkloadSpan(
+                timings_reporter, job_index=job_index, context_key=None, clock=time.monotonic
+            )
+            if timings_reporter is not None
+            else None
+        )
+        if span is not None:
+            span.begin()
+            span.phase("validating")
         try:
             validate_xml = back_xml_path(xml_path)
             rows = validate_job(_validate_job_config_from_args(
@@ -2102,9 +2120,14 @@ def run_validate_only(args: argparse.Namespace) -> int:
                 reset_best_dir=not best_dir_initialized,
                 append_summary=best_dir_initialized,
             ))
+            if span is not None:
+                span.finish("succeeded")
         except FileNotFoundError as exc:
             print(f"Skipping validation for {xml_path.name}: {exc}")
             continue
+        finally:
+            if span is not None:
+                span.close()
         survivors = sum(1 for r in rows if r.get("keep"))
         total_survivors += survivors
         print(f"Validated {validate_xml.stem}: selected={len(rows)} survivors={survivors}")
@@ -2274,6 +2297,11 @@ def main() -> int:
     p.add_argument("--timeframes", nargs="+", default=default_timeframes)
     p.add_argument("--param-files", nargs="+", default=None)
     p.add_argument(
+        "--timings-csv",
+        default="",
+        help="Append per-job phase timings (job_index,phase,status,elapsed_ms,recorded_at_utc) to this CSV",
+    )
+    p.add_argument(
         "--strategies",
         nargs="+",
         default=None,
@@ -2294,7 +2322,6 @@ def main() -> int:
     p.add_argument("--forward-date", default="")
     p.add_argument("--use-local", default="1", choices=["0", "1"])
     p.add_argument("--use-remote", default="0", choices=["0", "1"])
-    p.add_argument("--use-cloud", default="0", choices=["0", "1"])
     p.add_argument("--replace-report", default="1", choices=["0", "1"])
     p.add_argument("--shutdown-terminal", default="1", choices=["0", "1"])
     p.add_argument("--visual", default="0", choices=["0", "1"])
@@ -2435,6 +2462,8 @@ def main() -> int:
     best_dir_initialized = (best_dir / "best_summary.csv").is_file()
 
     db_reporter = create_reporter()
+    if args.timings_csv:
+        db_reporter = TimingsCsvReporter(db_reporter, Path(args.timings_csv))
     db_reporter.run_started(
         total_jobs=len(jobs),
         from_date=args.from_date,
@@ -2662,7 +2691,7 @@ def _run_batch_jobs(
                 "Leverage": args.leverage,
                 "UseLocal": args.use_local,
                 "UseRemote": args.use_remote,
-                "UseCloud": args.use_cloud,
+                "UseCloud": "0",
                 "Visual": args.visual,
                 "Port": args.port,
             }

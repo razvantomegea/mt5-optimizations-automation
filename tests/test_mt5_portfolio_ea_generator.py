@@ -40,7 +40,7 @@ def _manifest(count: int) -> PortfolioManifest:
 
 
 def _sets_dir() -> Path:
-    return Path(__file__).resolve().parents[2] / "EAs" / "Favorites" / "sets"
+    return Path(__file__).resolve().parents[3] / "EAs" / "Favorites" / "sets"
 
 
 def test_generated_ea_keeps_same_symbol_instances_separate() -> None:
@@ -76,7 +76,7 @@ def test_canonical_ea_revision_matches_checked_in_identity() -> None:
 
     identity = json.loads(
         (
-            Path(__file__).resolve().parents[2]
+            Path(__file__).resolve().parents[3]
             / "lib"
             / "optimizations"
             / "canonical-ea-revision.json"
